@@ -34,7 +34,7 @@ RUNS_RELATIVE = "outputs/rsvt_training"
 METADATA_RELATIVE = "data/raw/m3dsynth/metadata"
 UID_MAP_RELATIVE = "reports/supplementary/data_label_audit_20261111/metadata_review_v2/m3dsynth_source_groups.csv"
 # What a GPU runtime does: train the model, or run one of the checks (no training).
-RUNS = ("train", "crop_check", "pretrain_check", "scan_check", "hard_negative_check", "place_training")
+RUNS = ("train", "crop_check", "pretrain_check", "scan_check", "hard_negative_check", "place_training", "baselines")
 
 
 class M3DNotebookSession:
@@ -42,7 +42,7 @@ class M3DNotebookSession:
                  patients_train=200, patients_validation=100, generators=("cycle", "pix2pix", "diffusion"),
                  resume_session="", configuration=None, store_root=None, cache_root=None, work_root=None,
                  lidc_root=None, metadata_dir=None, enforce_drive=True, display_enabled=True, code_commit=None, run="train",
-                 recheck_dataset=True, fine_init="", scan_model="auto", crop_weights="auto"):
+                 recheck_dataset=True, fine_init="", scan_model="auto", crop_weights="auto", baselines=None):
         if run not in RUNS:
             raise ValueError("RUN must be one of: " + ", ".join(f'"{r}"' for r in RUNS))
         self.run = run
@@ -50,6 +50,8 @@ class M3DNotebookSession:
         # used ("auto" = the newest that saved one). "place_training" also takes the crop network of a hard-negative
         # check of that run ("auto" = the newest).
         self.scan_model, self.crop_weights = scan_model, crop_weights
+        # RUN = "baselines": which dense baselines to train (None = all of m3d_baselines.MODELS).
+        self.baselines = tuple(baselines) if baselines else None
         # False: skip the full read-back of a saved store that an earlier run already read back in full.
         self.recheck_dataset = recheck_dataset
         self.project, self.code_root = Path(project).resolve(), Path(code_root).resolve()
@@ -637,6 +639,8 @@ class M3DNotebookSession:
             return self.run_hard_negative_check(**settings)
         if self.run == "place_training":
             return self.run_place_training(**settings)
+        if self.run == "baselines":
+            return self.run_baselines(**settings)
         self._html('<p>No check in this run (RUN = "train"); training follows in the next section.</p>')
         return None
 
@@ -1125,6 +1129,88 @@ class M3DNotebookSession:
         plt.close(figure)
         return rows
 
+    def run_baselines(self, *, device=None, **settings):
+        """With RUN = "baselines": dense 3D ResNet / ViT baselines on the trained run's patients, compared with runs 3 and 4."""
+        if self.run != "baselines":
+            self._html(f'<p>Baselines skipped (RUN = "{self.run}").</p>')
+            return None
+        device = device or ("cuda" if torch.cuda.is_available() else None)
+        if device is None:
+            self._html("<p><b>No GPU in this runtime, so the baselines wait.</b> Switch to a GPU runtime "
+                       "(Runtime → Change runtime type → L4) and Run all.</p>")
+            return None
+        from rsvt.experiments import m3d_baselines as dense
+        from rsvt.experiments import m3d_scan_check as scan
+        parent = self.project / RUNS_RELATIVE
+        trained = scan.find_trained_run(parent, self.scan_model)
+        names = self.baselines or tuple(settings.get("models") or dense.MODELS)
+        rows, printer = [], self._progress_printer("[baselines]")
+        if self.display_enabled:
+            from IPython.display import HTML, display
+            self._handles = {"status": display(HTML(f"<p>Baselines on the patients of run {escape(trained['run'])}: "
+                                                    f"{escape(', '.join(names))}…</p>"), display_id=True),
+                             "table": display(HTML("<p>Epoch results appear here.</p>"), display_id=True)}
+
+        def progress(event):
+            if event.get("event") == "epoch":
+                rows.append(event)
+                if self.display_enabled:
+                    from IPython.display import HTML
+                    number = lambda v: "—" if v is None else f"{v:.3f}"
+                    self._handles["table"].update(HTML(table_html(
+                        ["Model", "Epoch", "LR", "Train objective", "Selection AUROC", "Removal AUROC", "Insertion AUROC"],
+                        [[r["model"], r["epoch"], f"{r['learning_rate']:.2g}", number(r["training_objective"]),
+                          number(r["validation_selection_auroc"]), number(r["validation_removal_auroc"]),
+                          number(r["validation_insertion_auroc"])] for r in rows])))
+            elif event.get("event") == "logical_batch":
+                if self.display_enabled:
+                    from IPython.display import HTML
+                    self._handles["status"].update(HTML(f"<p><b>{escape(event['model'])}: epoch {event['epoch']} — "
+                                                        f"batch {event['batch']}/{event['batches']}</b></p>"))
+            else:
+                printer(event)
+        folder = self.root / "baselines"
+        result = dense.train_baselines(self._store(), trained, folder, names=names, device=device, runs_parent=parent,
+                                       progress=progress, **settings)
+        self.artifacts["baselines/" + dense.RESULT] = {"sha256": sha256_path(folder / dense.RESULT)}
+        self.show_baselines(result)
+        return result
+
+    def show_baselines(self, result):
+        import matplotlib.pyplot as plt
+        number = lambda v: "—" if v is None else f"{v:.2f}"
+        operations = ("removal", "insertion")
+
+        def cell(entry):
+            ci = entry.get("ci95")
+            return number(entry.get("auroc")) + (f" [{ci[0]:.2f}–{ci[1]:.2f}]" if ci else "")
+        compute = lambda v: "—" if v is None else (f"{v / 1000:.1f} TMAC" if v >= 1000 else f"{v:.0f} GMAC")
+        rows = [(r["label"], cell(r["removal"]), cell(r["insertion"]), compute(r["gmac_per_scan"]),
+                 ", ".join(f"{g} {number(v)}" for g, v in sorted((r.get("per_generator") or {}).items())) or "—")
+                for r in result["comparison"]]
+        self._html("<h3>Dense baselines against RSVT (validation)</h3>"
+                   + table_html(["Model", "Removal AUROC", "Insertion AUROC", "Compute per scan", "AUROC by generator"], rows)
+                   + "<p>Brackets are 95% intervals that resample whole patients; 0.5 = chance. Every checkpoint, ours and "
+                     "the baselines', was chosen on these validation scans. Compute is multiply-accumulates per scan; for "
+                     "run 4 it is the crop network scoring the whole scan (the scan check's median). Test volumes are not "
+                     f"opened.</p><p><b>Conclusion:</b> {escape(result['interpretation'])}</p>")
+        figure, axis = plt.subplots(figsize=(max(6, 1.6 * len(result["comparison"])), 3.8))
+        labels = [r["name"] for r in result["comparison"]]
+        for j, op in enumerate(operations):
+            values = [r[op].get("auroc") or np.nan for r in result["comparison"]]
+            errors = np.array([[v - r[op]["ci95"][0], r[op]["ci95"][1] - v] if r[op].get("ci95") else [0, 0]
+                               for v, r in zip(values, result["comparison"])]).T
+            axis.bar(np.arange(len(labels)) + (j - .5) * .38, values, .38, yerr=errors, capsize=3, label=op)
+        axis.set_xticks(range(len(labels)), labels, fontsize=8, rotation=15)
+        axis.axhline(.5, color="grey", linestyle=":")
+        axis.set(title="Validation AUROC against authentic scans", ylim=(0, 1))
+        axis.grid(alpha=.2)
+        axis.legend(fontsize=8)
+        figure.tight_layout()
+        self._figure(figure, "baselines.png")
+        plt.close(figure)
+        return rows
+
     def train_when_ready(self, diagnostics=None):
         """Train (or resume) on a GPU unless a data check blocks it; on a CPU runtime explain the next step."""
         if self.run != "train":
@@ -1282,6 +1368,11 @@ class M3DNotebookSession:
         if run4.exists():
             record = json.loads(run4.read_text(encoding="utf-8"))
             text += (f"Run 4 (run {record['model']['run']} with the crop network of {record['crop_weights']['run']}): "
+                     + record["interpretation"] + "\n\n")
+        dense = self.root / "baselines" / "baselines.json"
+        if dense.exists():
+            record = json.loads(dense.read_text(encoding="utf-8"))
+            text += (f"Dense baselines ({', '.join(record['trained_here'])}) on the patients of run {record['model']['run']}: "
                      + record["interpretation"] + "\n\n")
         text += "Test volumes acquired/opened: 0.\n"
         (self.root / "run_overview.md").write_text(text, encoding="utf-8")

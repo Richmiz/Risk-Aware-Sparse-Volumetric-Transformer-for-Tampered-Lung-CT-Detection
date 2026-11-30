@@ -44,6 +44,10 @@ false alarms in unedited training scans, and the validation scans are scanned be
 classifier reading the top 16 places to 0.73 / 0.74. `RUN` defaults to run 4 ("place_training"):
 that crop network (`CROP_WEIGHTS`) is frozen, its top 16 places of every scan are cached, and
 the rest of the model trains on them with run 3's objective and checkpoint rule.
+
+30 Nov 2026 (late): run 4 reached 0.77 / 0.74. `RUN` defaults to the dense baselines ("baselines"):
+3D ResNet-50 and 3D ViT on the 96^3 whole-scan view and the ResNet on a 192^3 view, on run 3's
+patients, batches, schedule and checkpoint rule (`BASELINES` names which), compared with runs 3 and 4.
 """
 
 from copy import deepcopy
@@ -140,9 +144,11 @@ def training_notebook():
         'before training. This takes hours; keep the tab open.\n'
         '2. **Then on a GPU runtime** (Runtime → Change runtime type → L4): it opens the saved dataset (read back in full '
         'once; later runs skip that unless `RECHECK_DATASET = True`), reuses the checks and then does what `RUN` says. '
-        'The default, `RUN = "place_training"` (run 4), freezes the crop network of the newest hard-negative check '
-        '(`CROP_WEIGHTS`), lets it pick the 16 most suspicious places in every training and validation scan once, '
-        'and trains the rest of the model on them (roughly 1–1½ hours). `RUN = "hard_negative_check"` fine-tunes only '
+        'The default, `RUN = "baselines"`, trains the dense comparison models (3D ResNet-50 and 3D ViT reading the whole '
+        'scan; `BASELINES` names which) on the same patients and settings as the model and compares them with runs 3 '
+        'and 4 (roughly 1½–2 hours for all three). `RUN = "place_training"` (run 4) freezes the crop network of the '
+        'newest hard-negative check (`CROP_WEIGHTS`), lets it pick the 16 most suspicious places in every training and '
+        'validation scan once, and trains the rest of the model on them. `RUN = "hard_negative_check"` fine-tunes only '
         'the crop network on the crops it wrongly flags in unedited training scans, then scans every validation scan '
         'before and after. `RUN = "scan_check"` only scans the validation scans and lets the crop network '
         'choose the crops its scan classifier reads (about 25 minutes, no training). `RUN = "train"` '
@@ -176,10 +182,13 @@ def training_notebook():
          'random weights, and a run folder names one check. With `RUN = "place_training"`, `"hard_negative_check"` or '
          '`"scan_check"`, `SCAN_MODEL = "auto"` uses the selected model of the newest training run that saved one; a '
          'run folder names another. With `RUN = "place_training"`, `CROP_WEIGHTS = "auto"` takes the crop network of '
-         'the newest hard-negative check of that run; a run folder names another check.',
+         'the newest hard-negative check of that run; a run folder names another check. With `RUN = "baselines"`, '
+         '`BASELINES` lists the dense models to train; finished ones from earlier runs are kept in the comparison, so '
+         'after a disconnect list only the missing ones.',
          'PROJECT = "/content/drive/MyDrive/Research/LUNG-CT-SCAN"\n'
          f'REPOSITORY = "{REPOSITORY}"\n'
-         'RUN = "place_training"     # run 4; or "train", or a check: "hard_negative_check", "scan_check", ...\n'
+         'RUN = "baselines"          # dense baselines; or "place_training" (run 4), "train", or a check\n'
+         'BASELINES = ["resnet3d_96", "vit3d_96", "resnet3d_192"]  # RUN = "baselines": models to train\n'
          'SCAN_MODEL = "auto"        # run 4 and checks: the trained run they use; "auto" = newest with a selected model\n'
          'CROP_WEIGHTS = "auto"      # run 4: crop network of the newest hard-negative check of that run\n'
          'FINE_INIT = "auto"         # crop network start: "auto" = latest passed pretraining check; "" = random\n'
@@ -210,7 +219,7 @@ def training_notebook():
          '    patients_validation=PATIENTS_VALIDATION, generators=tuple(GENERATORS),\n'
          '    lidc_root=LIDC_ROOT or None, resume_session=RESUME_FOLDER, code_commit=RSVT_COMMIT, run=RUN,\n'
          '    recheck_dataset=RECHECK_DATASET, fine_init=FINE_INIT, scan_model=SCAN_MODEL,\n'
-         '    crop_weights=CROP_WEIGHTS)\n'
+         '    crop_weights=CROP_WEIGHTS, baselines=BASELINES)\n'
          'print("Run folder in Drive:", session.root)\n'),
         ('hardware','5. Check the actual runtime and GPU',
          'Why: a server label is not proof of a GPU. This checks what PyTorch sees. Data preparation and the data checks '
@@ -249,8 +258,14 @@ def training_notebook():
          'Why: see parameters and compute. The 96³ view gives anatomy context and a router chooses K native-resolution crops; '
          'evidence is read only there. The table compares this with running the same encoder over the whole native volume.',
          'if session.has_store():\n    parameter_count = session.show_model()\n'),
-        ('crop_check','12. Run 4, or a check, as RUN says',
-         'Why: run 3 (27 Nov 2026) scored 0.93 for removal and 0.87 for insertion (validation AUROC) with the edit\'s crop '
+        ('crop_check','12. Baselines, run 4, or a check, as RUN says',
+         'Why: run 4 (30 Nov 2026) reached validation AUROC 0.77 for removal and 0.74 for insertion; whether that is good '
+         'needs dense models trained on the same data. With `RUN = "baselines"` (the default) this trains a 3D ResNet-50 '
+         'and a 3D ViT on the 96³ whole-scan view and the ResNet on a 192³ view (`BASELINES`), with run 3\'s patients, '
+         'batches, learning-rate schedule, early stopping and checkpoint rule and a standard loss, then shows one table: '
+         'run 3, run 4 and each baseline, with removal and insertion AUROC, 95% intervals, compute per scan and AUROC by '
+         'generator. Each model is saved when it finishes. Roughly 1½–2 hours on an L4 for all three. '
+         'Background to the other options: run 3 (27 Nov 2026) scored 0.93 for removal and 0.87 for insertion with the edit\'s crop '
          'added, but its router found the edit in only 55% and 35% of scans (0.66 and 0.55 as it ran). The scan check '
          '(30 Nov) let the crop network choose the places instead; the hard-negative check then trained it on its own '
          'false alarms, after which run 3\'s scan classifier, not retrained, scored 0.73 and 0.74 on its top 16 places. '

@@ -223,6 +223,19 @@ pairs held (removal 98%, insertion 99%). Pix2pix stayed weak (0.61 / 0.56; inser
 | What run 4 decides | Added (exploratory) | Both operations at AUROC ≥ 0.80: dense baselines on the same patients next, test set still closed. A generator below 0.65: the crop network for that generator next |
 | Validation reuse | Noted | The validation scans have now guided several choices (checkpoint, checks, run 4's design); claims need the untouched test set |
 
+## Amendment 30 November 2026 (late) — run 4 result and the dense baselines
+
+Run 4 (`c2f_20261130T130007_758462Z`, commit `ecd2bb8`) reached validation AUROC 0.77 (0.70–0.82) for removal and 0.74
+(0.70–0.79) for insertion at epoch 30 of 30 (run 3 as it ran: 0.66 / 0.55), from 0.73 / 0.74 before training. By
+generator: cycle 0.76 / 0.80, diffusion 0.83 / 0.83, pix2pix 0.68 / 0.58.
+
+| Decision | Status | Rule |
+|---|---|---|
+| Run 4's rule ("crop network for pix2pix next") | Deferred (user decision) | The dense baselines first: whether 0.77 / 0.74 is good depends on them |
+| Next GPU run | Changed | `RUN = "baselines"` (notebook default): 3D ResNet-50 on the 96³ and 192³ whole-scan views and a 3D ViT on the 96³ view, on run 3's patients, batches, schedule, early stopping and checkpoint rule; class-balanced BCE plus removal BCE, no tail risk; left-right flips |
+| Comparison | Added (exploratory) | One table of run 3, run 4 and every finished baseline trained on the same configuration, with patient-level intervals, compute per scan and AUROC by generator; per operation run 4 is called ahead, level (intervals overlap) or behind the best baseline |
+| Large files | Noted | Files over the Drive connector's 10 MB download limit are checked by size against their receipts; the rest by SHA-256 |
+
 Kelanjutan QA 13 November: run `qa_20261113T005049_219029Z` telah direview dari
 Drive. Semua 103 file metadata cocok checksum; 300 hash header sampel cocok F01;
 123 preview tercatat (110 train/13 validation), 25 titik test dikecualikan.

@@ -137,8 +137,10 @@ class NotebookSourceTests(unittest.TestCase):
         names=[name for name,_ in code]
         self.assertEqual(names[names.index('crop_check')+1],'training')  # the check comes before training
         cells=dict(code)
-        # 30 Nov (night): run 4 trains the scan classifier on the hard-negative crop network's top places
-        self.assertIn('RUN = "place_training"',cells['settings'])
+        # 30 Nov (late): after run 4, the dense baselines on the same patients
+        self.assertIn('RUN = "baselines"',cells['settings'])
+        self.assertIn('BASELINES = ["resnet3d_96", "vit3d_96", "resnet3d_192"]',cells['settings'])
+        self.assertIn('baselines=BASELINES',cells['session'])
         self.assertIn('CROP_WEIGHTS = "auto"',cells['settings'])
         self.assertIn('crop_weights=CROP_WEIGHTS',cells['session'])
         self.assertIn('SCAN_MODEL = "auto"',cells['settings'])

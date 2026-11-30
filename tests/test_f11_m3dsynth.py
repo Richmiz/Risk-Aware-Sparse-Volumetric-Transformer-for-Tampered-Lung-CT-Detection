@@ -1782,6 +1782,78 @@ class ScanCheck(unittest.TestCase):
         self.assertIn("spread across generators", interpret(start, metrics(.78, .74), ran, 9))
         self.assertIn("No risk-stage epoch", interpret(start, metrics(.5, .5), ran, None))
 
+    TINY = {"resnet_tiny": {"arch": "resnet", "size": 96, "width": 2, "micro": 2},
+            "vit_tiny": {"arch": "vit", "size": 96, "patch": 16, "dimension": 8, "layers": 1, "heads": 2, "micro": 4},
+            "resnet_tiny_32": {"arch": "resnet", "size": 32, "width": 2, "micro": 2}}
+
+    def test_baseline_views_equal_area_resampling_of_each_scan(self):
+        from rsvt.experiments import m3d_baselines as dense
+        volumes = self.validation.rows
+        coarse = dense.Views(self.store, volumes, 96, "cpu")
+        np.testing.assert_array_equal(coarse.get(volumes[1]), self.store.coarse(volumes[1]))
+        views = dense.Views(self.store, volumes, 32, "cpu")
+        resampler = AreaResampler((32, 32, 32))
+        for volume in volumes:
+            key = volume["series_key"]
+            u16 = np.array(self.store.real(key))
+            if volume["kind"] == "manipulated":
+                (z0, y0, x0), (z1, y1, x1) = volume["box_start_zyx"], volume["box_stop_zyx"]
+                u16[z0:z1, y0:y1, x0:x1] = self.store.box(volume)[0]
+            expected = resampler.view(u16, self.store.lut(key))
+            np.testing.assert_allclose(views.get(volume), expected, atol=2e-3)  # real views are kept as float16
+
+    def test_baseline_compute_counts_the_transformer_analytically(self):
+        from rsvt.experiments import m3d_baselines as dense
+        model = dense.build(self.TINY["vit_tiny"])
+        tokens, d, hidden = 6 ** 3 + 1, 8, 32
+        expected = 6 ** 3 * 8 * 16 ** 3 + (4 * tokens * d * d + 2 * tokens * tokens * d + 2 * tokens * d * hidden) + 8 * 2
+        self.assertAlmostEqual(dense.count_macs(model, 96), expected / 1e9, places=12)
+        self.assertGreater(dense.count_macs(dense.build(self.TINY["resnet_tiny_32"]), 32), 0)
+        with self.assertRaisesRegex(ValueError, "Unknown baseline architecture"):
+            dense.build({"arch": "mlp"})
+
+    def test_baselines_train_on_the_same_patients_and_join_the_comparison(self):
+        from rsvt.experiments import m3d_baselines as dense
+        from rsvt.experiments import m3d_scan_check as scan
+        trained = scan.find_trained_run(self.parent)
+        runs = Path(self.tmp.name) / "dense_project"
+        store = M3DStore(self.fx.store, Path(self.tmp.name) / "cache_dense")
+        events = []
+        first = dense.train_baselines(store, trained, runs / "c2f_20261130T130000_000000Z/baselines",
+                                      names=("resnet_tiny", "resnet_tiny_32"), device="cpu", runs_parent=runs,
+                                      resamples=10, models=self.TINY, progress=events.append)
+        self.assertEqual(first["test_volumes_opened"], 0)
+        self.assertEqual(set(first["baselines"]), {"resnet_tiny", "resnet_tiny_32"})
+        names = [r["name"] for r in first["comparison"]]
+        self.assertEqual(names[0], "rsvt_run3_router")
+        self.assertTrue({"resnet_tiny", "resnet_tiny_32"} <= set(names))
+        for name in ("resnet_tiny", "resnet_tiny_32"):
+            saved = json.loads((runs / "c2f_20261130T130000_000000Z/baselines" / name / dense.MODEL_RESULT).read_text(
+                encoding="utf-8"))
+            self.assertEqual(saved["epochs_completed"], 2)
+            self.assertGreater(saved["gmac_per_scan"], 0)
+            for op in ("removal", "insertion"):
+                self.assertIsNotNone(saved["intervals"][op]["auroc"])
+        self.assertTrue({"epoch", "logical_batch"} <= {e.get("event") for e in events})
+        # A later run trains only what is missing; the comparison keeps the earlier models.
+        second = dense.train_baselines(store, trained, runs / "c2f_20261130T140000_000000Z/baselines", names=("vit_tiny",),
+                                       device="cpu", runs_parent=runs, resamples=10, models=self.TINY)
+        self.assertEqual(second["trained_here"], ["vit_tiny"])
+        self.assertEqual(set(second["baselines"]), {"resnet_tiny", "resnet_tiny_32", "vit_tiny"})
+        with self.assertRaisesRegex(ValueError, "Unknown baselines"):
+            dense.train_baselines(store, trained, runs / "x", names=("nope",), device="cpu", models=self.TINY)
+
+    def test_baseline_conclusions(self):
+        from rsvt.experiments.m3d_baselines import interpret
+        row = lambda name, rem, ins: {"name": name, "removal": {"auroc": rem[0], "ci95": rem[1:]},
+                                      "insertion": {"auroc": ins[0], "ci95": ins[1:]}}
+        ours = row("rsvt_run4_places", (.77, .70, .82), (.74, .70, .79))
+        self.assertIn("ahead of every dense baseline",
+                      interpret([ours, row("resnet3d_96", (.6, .52, .66), (.58, .52, .63))]))
+        self.assertIn("not clearly better", interpret([ours, row("resnet3d_192", (.75, .68, .81), (.6, .55, .66))]))
+        self.assertIn("needs rethinking", interpret([ours, row("vit3d_96", (.9, .86, .94), (.7, .66, .74))]))
+        self.assertIn("nothing to compare", interpret([row("resnet3d_96", (.6, .5, .7), (.6, .5, .7))]))
+
     def test_hard_negative_conclusions(self):
         from rsvt.experiments.m3d_hard_negative_check import interpret
 
@@ -1860,6 +1932,17 @@ class ScanCheck(unittest.TestCase):
                      "place_training/places_cache.pt.json", "figures/place_training.png"):
             self.assertIn(name, records)
         self.assertIn("Run 4 (run " + self.RUN, (run4.root / "run_overview.md").read_text(encoding="utf-8"))
+        dense = M3DNotebookSession(root / "project", REPO, run="baselines", baselines=("vit_tiny",), **common)
+        self.assertIsNone(training.run_baselines())  # RUN = "train": skipped
+        with mock.patch.object(torch.cuda, "is_available", return_value=False):
+            self.assertIsNone(dense.run_check())  # waits for a GPU
+        result = dense.run_check(device="cpu", models=self.TINY, resamples=10)
+        self.assertEqual(result["trained_here"], ["vit_tiny"])
+        records = dense.verify_saved()
+        for name in ("baselines/baselines.json", "baselines/vit_tiny/result.json", "figures/baselines.png"):
+            self.assertIn(name, records)
+        self.assertIn("Dense baselines (vit_tiny) on the patients of run " + self.RUN,
+                      (dense.root / "run_overview.md").read_text(encoding="utf-8"))
 
 
 class BoxRuleAndLabelTail(unittest.TestCase):

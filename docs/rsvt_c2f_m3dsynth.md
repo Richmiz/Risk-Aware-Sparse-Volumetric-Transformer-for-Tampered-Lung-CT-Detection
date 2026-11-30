@@ -588,12 +588,65 @@ baselines on the same patients and compare accuracy and compute before the test 
 opened; otherwise, a generator below 0.65 → the crop network for that generator is the
 next step, not the fusion.
 
+### Result (30 November 2026)
+
+L4 GPU, commit `ecd2bb8`, run `c2f_20261130T130007_758462Z`, 66 minutes: the place cache
+of all 3,796 training and validation scans took 11½ minutes, 30 epochs about 42. Before
+training the model gave the hard-negative check's top-16 scores exactly (0.728 / 0.741).
+The two large files (`best.pt`, 14.5 MB; `places_cache.pt`, 35 MB) exceed the Drive
+connector's 10 MB download limit, so they were checked by size against both receipts;
+every other file was checked by SHA-256.
+
+| Measure (validation; 95% intervals resample patients) | Removal | Insertion |
+|---|---|---|
+| Run 3 as it ran (router's 16 crops) | 0.66 (0.60–0.72) | 0.55 (0.47–0.62) |
+| Run 4 before training (same places) | 0.73 (0.65–0.80) | 0.74 (0.70–0.79) |
+| Run 4 selected (epoch 30 of 30) | 0.77 (0.70–0.82) | 0.74 (0.70–0.79) |
+| Recall at 10% authentic FPR, run 3 → run 4 | 27% → 42% | 23% → 46% |
+| AUROC by generator, run 4: cycle / diffusion / pix2pix | 0.76 / 0.83 / 0.68 | 0.80 / 0.83 / 0.58 |
+
+* Insertion improved beyond run 3's interval; removal improved with overlapping
+  intervals. Removal vs insertion is now told apart in 75% of edited scans (run 3: 53%).
+  The top 16 places reach the edit in 99% of removal and 88% of insertion scans.
+* Training changed little: the training volume loss fell from 0.64 to 0.46, while
+  validation rose only from 0.73 to 0.77 (removal) and stayed at 0.74 (insertion), close
+  to the largest crop score alone (0.74 / 0.73). The limit is the crop network's
+  evidence, above all for pix2pix insertions (350 of the 1,160 insertion scans).
+* The rule pointed to pix2pix; the dense baselines were run first (user decision, 30
+  Nov), because whether 0.77 / 0.74 is good depends on them.
+
+## Dense baselines
+
+`src/rsvt/experiments/m3d_baselines.py` (`RUN = "baselines"`, the notebook default from
+the late evening of 30 Nov) trains dense models that read the whole scan at once,
+resampled to a cube by exact area averaging after the same HU window:
+
+| Name | Model | Input |
+|---|---|---|
+| `resnet3d_96` | 3D ResNet-50 (bottlenecks 3/4/6/3, GroupNorm, base width 16) | the 96³ view the coarse branch reads |
+| `vit3d_96` | 3D ViT, 8³ patches (1,728 tokens), 4 layers of width 128 | the same 96³ view |
+| `resnet3d_192` | the same ResNet | a 192³ view, about twice as fine |
+
+The 192³ view of each real series is built once; an edited scan adds the area-averaged
+difference of its box over the box's footprint, as the 96³ view does. All three use run
+3's patients, logical batches, learning rate, warmup and cosine schedule, early stopping
+and checkpoint rule, with the standard loss (class-balanced BCE for edited vs authentic
+plus BCE for removal vs insertion, no tail-risk term) and left-right flips. Each model is
+saved when it finishes, and the comparison takes every finished baseline in project
+Drive trained on the same configuration, so after a disconnect only the missing names
+need `BASELINES`. Compute is counted as multiply-accumulates per scan (convolution and
+linear hooks; transformer layers analytically). One table shows run 3, run 4 and each
+baseline with intervals, compute and AUROC by generator; for run 4 the compute is the
+scan check's median for scoring the whole scan. The conclusion says, per operation,
+whether run 4 is ahead of, level with (intervals overlap) or behind the best baseline.
+
 ## Running it
 
 Open `notebooks/01_RSVT_TRAINING.ipynb` in Colab from GitHub and use Run all. On a
-GPU, `RUN` chooses what the run does: `"place_training"` (run 4, the default since the
-night of 30 Nov) trains the rest of the model on the cached places of the crop network
-that `CROP_WEIGHTS` names, in section 12; `"hard_negative_check"` and `"scan_check"`
+GPU, `RUN` chooses what the run does: `"baselines"` (the default since the late evening
+of 30 Nov) trains the dense baselines that `BASELINES` lists and compares them with runs 3
+and 4, in section 12; `"place_training"` (run 4) trains the rest of the model on the
+cached places of the crop network that `CROP_WEIGHTS` names, in section 12; `"hard_negative_check"` and `"scan_check"`
 run those checks in section 12 on the model `SCAN_MODEL` names; `"train"` trains the
 full model in section 13, its crop network starting from the latest passed pretraining
 check (`FINE_INIT = "auto"`; `""` starts from random weights); `"pretrain_check"` and
