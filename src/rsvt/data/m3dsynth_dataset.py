@@ -11,11 +11,15 @@
   real), not from the author mask. On M3Dsynth removals the authors' mask is a
   ~33 mm cube while the changed voxels span a cube with as many slices as pixels,
   3-5x deeper on 2-3 mm slices (store of 26 Nov 2026).
+* Local cache (30 Nov 2026): `localize` fetches series and box files from Drive with
+  several threads at once; one at a time, run 3 spent about 70 minutes here. Each file
+  is still checked against its checksum.
 """
 
 from __future__ import annotations
 
 from collections import OrderedDict, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 from pathlib import Path
@@ -23,7 +27,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from rsvt.data.m3dsynth_store import materialize_local, sha256_path, write_json
+from rsvt.data.m3dsynth_store import materialize_local, sha256_bytes, sha256_path, write_json
 
 WINDOW_HU = (-1000., 400.)
 COARSE_SHAPE = (96, 96, 96)
@@ -201,13 +205,7 @@ class M3DStore:
         if key in self._boxes:
             self._boxes.move_to_end(key)
             return self._boxes[key]
-        path = self.root / volume["box_file"]
-        local = self.cache / volume["box_file"]
-        if not local.exists():
-            if sha256_path(path) != volume["box_file_sha256"]:
-                raise ValueError("Box checksum mismatch: " + key)
-            local.parent.mkdir(parents=True, exist_ok=True)
-            local.write_bytes(path.read_bytes())
+        local = self._fetch_box(volume)
         with np.load(local, allow_pickle=False) as data:
             scan, mask = data["scan"].copy(), data["mask"].copy()
         expected = [b - a for a, b in zip(volume["box_start_zyx"], volume["box_stop_zyx"])]
@@ -225,17 +223,40 @@ class M3DStore:
             self._boxes.popitem(last=False)
         return item
 
-    def localize(self, volumes, progress=None):
-        """Copy/verify everything a split needs into the local cache before training."""
+    def _fetch_box(self, volume):
+        """Local copy of one box file, copied from Drive after its checksum matched (safe in threads)."""
+        local = self.cache / volume["box_file"]
+        if not local.exists():
+            data = (self.root / volume["box_file"]).read_bytes()
+            if sha256_bytes(data) != volume["box_file_sha256"]:
+                raise ValueError("Box checksum mismatch: " + volume["volume_id"])
+            local.parent.mkdir(parents=True, exist_ok=True)
+            part = local.with_name(local.name + ".part")
+            part.write_bytes(data)
+            part.replace(local)
+        return local
+
+    def localize(self, volumes, progress=None, workers=8):
+        """Copy/verify everything a split needs into the local cache before training.
+
+        Series and box files come from Drive through `workers` threads at once; reading,
+        decompressing and hashing release the GIL, so the copies overlap.
+        """
         keys = sorted({v["series_key"] for v in volumes})
-        for i, key in enumerate(keys, 1):
+        boxes = [v for v in volumes if v["kind"] == "manipulated"]
+
+        def series(key):
             self.real(key)
             self.coarse_real(key)
-            if progress and (i % 10 == 0 or i == len(keys)):
-                progress({"stage": "local_cache", "series": i, "of": len(keys)})
-        for volume in volumes:
-            if volume["kind"] == "manipulated":
-                self.box(volume)
+        with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
+            for done, future in enumerate(as_completed([pool.submit(series, key) for key in keys]), 1):
+                future.result()
+                if progress and (done % 10 == 0 or done == len(keys)):
+                    progress({"stage": "local_cache", "series": done, "of": len(keys)})
+            for future in [pool.submit(self._fetch_box, volume) for volume in boxes]:
+                future.result()
+        for volume in boxes:  # labels from the local copies, in order
+            self.box(volume)
 
     def label_check(self, volumes):
         """Training labels (changed voxels) against the author masks, by operation and generator."""

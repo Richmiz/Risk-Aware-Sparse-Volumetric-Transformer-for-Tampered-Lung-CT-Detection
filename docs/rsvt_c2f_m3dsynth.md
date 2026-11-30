@@ -381,13 +381,91 @@ learning rate and checkpoint rule are those of run 2.
   between the score with the edit's crop added and the router-only score is what
   routing loses. If that gap is large, the router is the next thing to fix.
 
+### Result (27 November 2026)
+
+L4 GPU, commit `2a2fdf4`, run `c2f_20261127T120709_566644Z`, crop network started
+from the passed pretraining check; same data as runs 1 and 2. Early stopping ended
+it after epoch 20 (about 8 minutes per epoch); the selected checkpoint is epoch 12
+(selection AUROC 0.603). No test volume was opened.
+
+The notebook finished, but its last files (the summary, report, receipts and the
+selected model's final evaluation) never reached Drive: section 18 released the
+runtime before Drive had uploaded them. The values below come from `epoch_012.json`
+and `best_validation_predictions.json`, saved at that epoch; the intervals were
+computed afterwards from those predictions, resampling whole patients (100
+validation patients) 1,000 times.
+
+| Measure (validation, epoch 12) | Removal | Insertion |
+|---|---|---|
+| AUROC, the model as it runs (router's 16 crops) | 0.660 (0.595–0.717) | 0.547 (0.467–0.622) |
+| AUROC with the edit's crop added (diagnostic) | 0.932 (0.891–0.964) | 0.872 (0.840–0.896) |
+| The edit's crop alone, crop AUROC | 0.967 | 0.900 |
+| Router recall@16 | 55% | 35% |
+| AUROC on scans whose router crops reached the edit / missed it | 0.680 / 0.635 | 0.683 / 0.475 |
+| Recall at 10% authentic FPR (exploratory threshold) | 27% | 23% |
+| Fixed pairs ordered correctly, epoch 12 (start) | 100% (96.9%) | 91.7% (92.7%) |
+
+* The crop network now carries the edit inside the full model: with its crop added the
+  scan AUROC rose from run 2's 0.63 / 0.51 to 0.93 / 0.87, and joint training did not
+  erode it (the fixed pairs stayed at 98–100% / 91–94% in every epoch). The deferred
+  paired crop loss is not needed.
+* The model as it runs barely moved (run 2: 0.626 / 0.506; the intervals overlap). Two
+  things lose the evidence: the router reached the edit in only 55% of removal and 35%
+  of insertion scans (its recall has stayed at 31–39% in every run), and even when it
+  did, the scan scored about 0.68 rather than 0.87–0.93 with a crop centred on the edit.
+* Tamper AUROC 0.571; per generator cycle 0.598, diffusion 0.577, pix2pix 0.521;
+  removal-vs-insertion accuracy 53% (chance); edit-mask Dice ≈ 0.
+
+## Scan check
+
+`src/rsvt/experiments/m3d_scan_check.py` (`RUN = "scan_check"`, the notebook default
+from 30 Nov) trains nothing. It asks whether the crop network can choose the crops
+the scan classifier reads. It loads the selected model of the newest training run
+(`SCAN_MODEL = "auto"`; a run folder names another) and first checks that it gives
+the validation scores saved with that checkpoint again (largest difference in tamper
+probability ≤ 0.001); otherwise it stops. Then, for every validation scan:
+
+- it cuts crops of the model's own shape on a lattice over the scan, half a crop apart
+  along each axis, and keeps those whose footprint on the scan's own coarse view passes
+  the router's body test (no label is used);
+- it scores each with the crop network. Each real series is scanned once; a manipulated
+  scan scores again only the crops that overlap the box around its changed voxels,
+  because the crop network reads nothing outside its crop (residual and GroupNorm are
+  computed per crop);
+- it ranks the crops by score and keeps the top K distinct places (no two overlapping);
+- the trained fusion reads the top 16 (and 32) places in place of the router's crops,
+  with the same coarse context and weights.
+
+It reports, per operation: how often those places reach the edit (a changed voxel in
+the crop, as router recall counts it) and hold it (the share the training crop label
+needs), next to router recall, for K = 8, 16, 32 and 64; the rank of the first crop
+that holds the edit; AUROC with patient-level intervals for the router's crops, the
+top 16 and 32 places, the largest crop score alone and the router's crops plus the
+edit's crop; and multiply-accumulates and seconds per scan. Its conclusion rules
+describe the result and are not pre-registered:
+
+- the top 16 places raise the mean of removal and insertion AUROC by 0.10 or more:
+  crop-network selection becomes the model's crop selection and the scan classifier is
+  retrained on it (run 4);
+- they reach the edit at least 15 points more often than the router for both
+  operations but the AUROC gains less: retrain the scan classifier on crop-chosen crops
+  before judging the selection;
+- otherwise the crop network's highest scores fall on unedited tissue: train it with
+  hard negatives from scanned scans first.
+
+The same validation scans chose run 3's checkpoint, so the check compares ways of
+choosing crops; it is not a detection result. Scanning the whole scan is not sparse:
+its cost per scan is reported next to the model's, for the comparison with dense
+baselines.
+
 ## Running it
 
 Open `notebooks/01_RSVT_TRAINING.ipynb` in Colab from GitHub and use Run all. On a
-GPU, `RUN` chooses what the run does: `"train"` (the default) trains in section 13,
-its crop network starting from the latest passed pretraining check
+GPU, `RUN` chooses what the run does: `"scan_check"` (the default since 30 Nov) runs
+the scan check in section 12 on the model `SCAN_MODEL` names; `"train"` trains in
+section 13, its crop network starting from the latest passed pretraining check
 (`FINE_INIT = "auto"`; `""` starts from random weights); `"pretrain_check"` and
-`"crop_check"` run a check in section 12 and do not train.
+`"crop_check"` run the earlier checks in section 12. Only `"train"` trains.
 With `RUN = "train"`, section 3 continues the latest unfinished training
 run when there is one (`RESUME_SESSION = "auto"`), checking out the commit that
 run started with; otherwise it clones the public repository at `CODE_REF`. Section
@@ -403,13 +481,19 @@ False` (the default since 27 Nov) it skips that full read-back, about an hour on
 L4, when an earlier run already read the same store (same folder and manifest
 checksum) back without failures; the run's `dataset_verification.json` names that
 run. Every real series, coarse view and edit box is still compared with its
-manifest checksum when a run first loads it. Section 9 runs the data
+manifest checksum when a run first loads it. A run copies the series and edit boxes
+it needs from Drive to the runtime disk with eight threads (since 30 Nov; one at a
+time, run 3 spent about 70 minutes on it). Section 9 runs the data
 checks once per store (saved beside it) and holds training back if most samples
 failed archive verification or whole-scan statistics separate the classes.
 Sections 12 and 13 run only on a GPU; on a CPU runtime they stop with a message, so
 the cheap first run prepares and checks the data and a later GPU run does the rest.
-Section 18 releases the Colab runtime (`google.colab.runtime.unassign`) after
-section 17 has read every saved file back; if an earlier cell fails, the runtime is kept.
+Section 17 reads every saved file back through the Drive mount, which serves the
+runtime's local copies while Drive uploads them in the background. Section 18 therefore
+waits for every pending upload (`google.colab.drive.flush_and_unmount`) before it
+releases the Colab runtime (`google.colab.runtime.unassign`); run 3's last files were
+lost on 27 Nov because the runtime was released first. If an earlier cell fails, the
+runtime is kept.
 
 ## Limits
 
@@ -419,10 +503,11 @@ section 17 has read every saved file back; if an earlier cell fails, the runtime
   CT-GAN is not an independent external test until identities are reconciled.
 * The real-series conversion is a re-implementation; archive verification marks
   any mismatching sample ineligible rather than assuming equality.
-* The crop checks place a crop on the edit. The router's 16 crops held the edit for
-  37% of manipulated validation scans in the first run and 31% in the second, but in
-  the second run adding the edit's crop changed nothing, so the crop stage, not
-  routing, limited it. Routing becomes the question once the crops carry the edit.
+* The crop checks place a crop on the edit. The router's 16 crops reached the edit
+  for 37% of manipulated validation scans in the first run, 31% in the second and 39%
+  in the third. In run 3 the crop network carried the edit (AUROC 0.93 / 0.87 with the
+  edit's crop added) while the model as it runs scored 0.66 / 0.55, so crop selection,
+  not the crop stage, now limits the model.
 * Author masks do not cover the removal edits, so localization labels use the changed
   voxels. Why the removal edits are a voxel cube (as many slices as pixels) is not
   documented by the authors; `label_check.json` reports how much of each mask changed.

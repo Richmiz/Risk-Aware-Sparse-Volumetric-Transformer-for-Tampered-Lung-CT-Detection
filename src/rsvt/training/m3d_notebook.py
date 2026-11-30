@@ -33,8 +33,8 @@ STORE_RELATIVE = "datasets/m3dsynth_store"
 RUNS_RELATIVE = "outputs/rsvt_training"
 METADATA_RELATIVE = "data/raw/m3dsynth/metadata"
 UID_MAP_RELATIVE = "reports/supplementary/data_label_audit_20261111/metadata_review_v2/m3dsynth_source_groups.csv"
-# What a GPU runtime does: train the model, or run one of the checks before training (no training).
-RUNS = ("train", "crop_check", "pretrain_check")
+# What a GPU runtime does: train the model, or run one of the checks (no training).
+RUNS = ("train", "crop_check", "pretrain_check", "scan_check")
 
 
 class M3DNotebookSession:
@@ -42,10 +42,12 @@ class M3DNotebookSession:
                  patients_train=200, patients_validation=100, generators=("cycle", "pix2pix", "diffusion"),
                  resume_session="", configuration=None, store_root=None, cache_root=None, work_root=None,
                  lidc_root=None, metadata_dir=None, enforce_drive=True, display_enabled=True, code_commit=None, run="train",
-                 recheck_dataset=True, fine_init=""):
+                 recheck_dataset=True, fine_init="", scan_model="auto"):
         if run not in RUNS:
             raise ValueError("RUN must be one of: " + ", ".join(f'"{r}"' for r in RUNS))
         self.run = run
+        # RUN = "scan_check": the training run whose selected model is scanned ("auto" = the newest that saved one).
+        self.scan_model = scan_model
         # False: skip the full read-back of a saved store that an earlier run already read back in full.
         self.recheck_dataset = recheck_dataset
         self.project, self.code_root = Path(project).resolve(), Path(code_root).resolve()
@@ -627,6 +629,8 @@ class M3DNotebookSession:
             return self.run_crop_check(**settings)
         if self.run == "pretrain_check":
             return self.run_pretrain_check(**settings)
+        if self.run == "scan_check":
+            return self.run_scan_check(**settings)
         self._html('<p>No check in this run (RUN = "train"); training follows in the next section.</p>')
         return None
 
@@ -802,6 +806,107 @@ class M3DNotebookSession:
         plt.close(figure)
         return rows
 
+    def run_scan_check(self, *, device=None, **settings):
+        """With RUN = "scan_check": a trained model's crop network scans every validation scan and chooses the crops."""
+        if self.run != "scan_check":
+            self._html(f'<p>Scan check skipped (RUN = "{self.run}").</p>')
+            return None
+        device = device or ("cuda" if torch.cuda.is_available() else None)
+        if device is None:
+            self._html("<p><b>No GPU in this runtime, so the scan check waits.</b> Switch to a GPU runtime "
+                       "(Runtime → Change runtime type → L4) and Run all.</p>")
+            return None
+        from rsvt.experiments import m3d_scan_check as scan
+        trained = scan.find_trained_run(self.project / RUNS_RELATIVE, self.scan_model)
+        if self.display_enabled:
+            from IPython.display import HTML, display
+            self._handles["status"] = display(HTML(f"<p>Loading the selected model of run {escape(trained['run'])}…</p>"),
+                                              display_id=True)
+        folder = self.root / "scan_check"
+        result = scan.scan_check(self._store(), trained, folder, device=device,
+                                 progress=self._progress_printer("[scan check]"), **settings)
+        for name in (scan.RESULT, scan.VOLUMES):
+            self.artifacts["scan_check/" + name] = {"sha256": sha256_path(folder / name)}
+        self.show_scan_check(result)
+        return result
+
+    def show_scan_check(self, result):
+        import matplotlib.pyplot as plt
+        percent = lambda v: "—" if v is None else f"{100 * v:.0f}%"
+        number = lambda v: "—" if v is None else f"{v:.2f}"
+        operations = ("removal", "insertion")
+        found, detected, cost = result["finding"], result["detection"], result["cost"]
+        both = lambda value: " / ".join(value(op) for op in operations)
+
+        def auroc(name):
+            def one(op):
+                entry = detected[name][op]
+                ci = entry["ci95"]
+                return number(entry["auroc"]) + (f" [{ci[0]:.2f}–{ci[1]:.2f}]" if ci else "")
+            return both(one)
+        model, scans = result["model"], result["scans"]
+        rows = [("Model scanned", f"run {model['run']}, selected epoch {model['epoch']} (SHA-256 {model['weights_sha256'][:12]}…)"),
+                ("Its saved validation scores reproduced",
+                 f"largest difference {result['reproduction']['max_probability_difference']:.1e} — match"),
+                ("Validation scans: authentic / removal / insertion (patients)",
+                 f"{scans['authentic']} / {scans.get('removal', 0)} / {scans.get('insertion', 0)} ({scans['patients']})"),
+                ("Crops scored per scan (median)", f"{cost['crops_per_scan_median']:.0f}, half a crop apart"
+                 if result["settings"]["stride_fraction"] == .5 else f"{cost['crops_per_scan_median']:.0f}"),
+                ("Edit reached: router's crops vs the crop network's top 16 places (removal / insertion)",
+                 both(lambda op: f"{percent(found[op]['router_recall'])} vs {percent(found[op]['places_touch']['16'])}")
+                 if all(found.values()) else "—")]
+        if all(found.values()):
+            for k in ("8", "16", "32", "64"):
+                rows.append((f"Top {k} places hold the edit (removal / insertion)",
+                             both(lambda op: percent(found[op]["places_hold"][k]))))
+            rows.append(("Rank of the first crop that holds the edit, median (removal / insertion)",
+                         both(lambda op: number(found[op]["first_edit_rank_median"]))))
+        labels = {"router": "AUROC, the model as trained (router's crops)",
+                  "crop_chosen_16": "AUROC, the same model reading the crop network's top 16 places",
+                  "crop_chosen_32": "AUROC, … top 32 places",
+                  "largest_crop": "AUROC, largest crop score alone (no fusion)",
+                  "with_edit_crop": "AUROC, router's crops plus the edit's crop (diagnostic)"}
+        rows += [(label + " (removal / insertion)", auroc(name)) for name, label in labels.items()]
+        rows += [("Compute per scan: model as trained / crop scan (GMAC)",
+                  f"{number(cost['model_gmac_per_scan_median'])} / {number(cost['crop_scan_gmac_per_scan_median'])} "
+                  f"({number(cost['crop_scan_over_model'])}×)"),
+                 ("Crop scan time per scan on this GPU (median)", f"{number(cost['crop_scan_seconds_per_scan_median'])} s"),
+                 ("Conclusion", result["interpretation"])]
+        self._html("<h3>Scan check: can the crop network choose the crops? (validation only, no training)</h3>"
+                   + table_html(["Check", "Result"], rows)
+                   + "<p>“Reached” means a chosen crop contains a changed voxel (as router recall counts it); “hold” means "
+                     "it contains the share of the edit that the crop label needs in training. Places never overlap. "
+                     "Brackets are 95% intervals that resample whole patients. 0.5 = chance. These validation scans also "
+                     "chose the run's checkpoint, so compare the rows with each other; they are not detection results.</p>")
+        figure, axes = plt.subplots(1, 2, figsize=(12, 3.8))
+        ks = [8, 16, 32, 64]
+        for j, op in enumerate(operations):
+            if not found.get(op):
+                continue
+            line = axes[0].plot(ks, [found[op]["places_touch"][str(k)] for k in ks], marker="o", label=f"{op}: reached")[0]
+            axes[0].plot(ks, [found[op]["places_hold"][str(k)] for k in ks], marker="s", linestyle="--",
+                         color=line.get_color(), label=f"{op}: held")
+            axes[0].axhline(found[op]["router_recall"], color=line.get_color(), linestyle=":",
+                            label=f"{op}: router's 16 crops")
+        axes[0].set(title="Edit among the crop network's top places", xlabel="Places (K)", ylim=(0, 1), xscale="log")
+        axes[0].set_xticks(ks, [str(k) for k in ks])
+        names = list(labels)
+        for j, op in enumerate(operations):
+            values = [detected[n][op]["auroc"] or np.nan for n in names]
+            errors = np.array([[v - detected[n][op]["ci95"][0], detected[n][op]["ci95"][1] - v]
+                               if detected[n][op]["ci95"] else [0, 0] for v, n in zip(values, names)]).T
+            axes[1].bar(np.arange(len(names)) + (j - .5) * .38, values, .38, yerr=errors, capsize=3, label=op)
+        axes[1].set_xticks(range(len(names)), ["router", "top 16", "top 32", "largest crop", "+ edit crop"], fontsize=8)
+        axes[1].axhline(.5, color="grey", linestyle=":")
+        axes[1].set(title="AUROC against authentic scans", ylim=(0, 1))
+        for axis in axes:
+            axis.grid(alpha=.2)
+            axis.legend(fontsize=7)
+        figure.tight_layout()
+        self._figure(figure, "scan_check.png")
+        plt.close(figure)
+        return rows
+
     def train_when_ready(self, diagnostics=None):
         """Train (or resume) on a GPU unless a data check blocks it; on a CPU runtime explain the next step."""
         if self.run != "train":
@@ -945,6 +1050,11 @@ class M3DNotebookSession:
         if pretrain.exists():
             text += ("Crop pretraining check: " + json.loads(pretrain.read_text(encoding="utf-8"))["interpretation"]
                      + "\n\n")
+        scan = self.root / "scan_check" / "scan_check.json"
+        if scan.exists():
+            record = json.loads(scan.read_text(encoding="utf-8"))
+            text += (f"Scan check of run {record['model']['run']} (epoch {record['model']['epoch']}): "
+                     + record["interpretation"] + "\n\n")
         text += "Test volumes acquired/opened: 0.\n"
         (self.root / "run_overview.md").write_text(text, encoding="utf-8")
         if (self.root / "run_overview.md").read_text(encoding="utf-8") != text:

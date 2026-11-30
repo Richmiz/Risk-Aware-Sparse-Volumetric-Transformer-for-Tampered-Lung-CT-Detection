@@ -1441,6 +1441,210 @@ class PretrainedStart(unittest.TestCase):
         self.assertIn("no passed crop pretraining check", dict(random_start.show_configuration())["Crop network start"])
 
 
+class ScanCheck(unittest.TestCase):
+    """30 Nov 2026: a trained model's crop network scans every validation scan and chooses the crops (no training)."""
+
+    RUN = "c2f_20261127T120000_000000Z"
+
+    @classmethod
+    def setUpClass(cls):
+        import shutil
+        from rsvt.experiments import m3d_scan_check as scan
+        cls.tmp = TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.fx = Fixture(cls.tmp.name)
+        cls.fx.acquire()
+        root = Path(cls.tmp.name)
+        cls.store = M3DStore(cls.fx.store, root / "cache")
+        cls.parent = root / "project/outputs/rsvt_training"
+        training = cls.parent / cls.RUN / "training"
+        trainer.run_training(cls.fx.store, root / "cache_train", small_config(), training)
+        # The selected checkpoint is the last epoch here, whatever the tiny run's AUROC, with its validation scores.
+        for name in ("best.pt", "best.pt.json"):
+            shutil.copyfile(training / name.replace("best", "last"), training / name)
+        model, config, _ = scan.load_trained(cls.parent / cls.RUN, cls.store, "cpu")
+        _, validation = trainer.build_datasets(cls.store, config)
+        _, rows = trainer.evaluate(model, validation, "cpu", config)
+        store_mod.write_json(training / "best_validation_predictions.json", rows)
+        cls.validation = validation
+
+    @classmethod
+    def tearDownClass(cls):
+        import gc
+        gc.collect()
+        cls.tmp.cleanup()
+
+    def test_lattice_covers_the_scan_and_cuts_the_models_own_crops(self):
+        from rsvt.experiments import m3d_scan_check as scan
+        starts = scan.lattice_starts(SHAPE, (16, 32, 32), .5)
+        self.assertEqual(sorted({tuple(s) for s in starts}), sorted(
+            (z, y, x) for z in (0, 8) for y in (0, 16, 32) for x in (0, 16, 32)))
+        covered = np.zeros(SHAPE, bool)
+        for z, y, x in starts:
+            covered[z:z + 16, y:y + 32, x:x + 32] = True
+        self.assertTrue(covered.all())
+        with self.assertRaises(ValueError):
+            scan.lattice_starts(SHAPE, (16, 32, 32), 0.)
+        authentic = next(v for v in self.validation.rows if v["kind"] == "authentic")
+        key = authentic["series_key"]
+        window = self.store.lut(key)[np.asarray(self.store.real(key))]
+        for start in (*starts[:3], np.array([12, 40, 40]), np.array([-4, -8, 50])):  # edges and beyond the scan
+            image, valid = scan.window_crop(window, start, (16, 32, 32))
+            expected, inside, _ = self.store.crop(authentic, np.asarray(start) + np.array([8., 16., 16.]), (16, 32, 32))
+            np.testing.assert_array_equal(image, expected)
+            np.testing.assert_array_equal(valid, inside)
+        rng = np.random.default_rng(3)
+        coarse = rng.random((12, 12, 12)) * (rng.random((12, 12, 12)) > .7)
+        starts = scan.lattice_starts((40, 50, 60), (16, 24, 32), .5)
+        means = []
+        for s in starts:  # brute force: mean of the coarse voxels under the crop
+            lo = np.clip(np.floor(s * 12 / np.array([40, 50, 60])).astype(int), 0, 11)
+            hi = np.clip(np.ceil((s + np.array([16, 24, 32])) * 12 / np.array([40, 50, 60])).astype(int), lo + 1, 12)
+            means.append(coarse[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]].mean())
+        threshold = float(np.median(means))
+        fast = scan.body_candidates(coarse, starts, (16, 24, 32), (40, 50, 60), threshold=threshold)
+        np.testing.assert_array_equal(fast, np.asarray(means) > threshold)
+        self.assertTrue(0 < fast.sum() < len(fast))
+
+    def test_reused_scores_equal_scoring_every_crop_of_every_scan(self):
+        from rsvt.experiments import m3d_scan_check as scan
+        torch.manual_seed(5)
+        model = CoarseToFineRSVT(**small_config()["model"]).eval()
+        key = self.validation.rows[0]["series_key"]
+        volumes = [v for v in self.validation.rows if v["series_key"] == key]
+        self.assertGreater(sum(v["kind"] == "manipulated" for v in volumes), 1)
+        records, cost = scan.scan_series(model, self.store, key, volumes, crop_mm=16., batch=4, keep_scores=True, ks=(1, 2, 4),
+                                         fuse_ks=(2, 3))
+        self.assertEqual(cost["lattice_crops"], 18)
+        for volume, record in zip(volumes, records):
+            kept = record.pop("_scores")
+            centers, shape, candidates = kept["centers"], kept["shape"], kept["candidates"]
+            crops = [self.store.crop(volume, centers[i], shape) for i in candidates]
+            with torch.inference_mode():
+                direct = model.encode_crops(torch.from_numpy(np.stack([c[0] for c in crops]))[:, None],
+                                            torch.from_numpy(np.stack([c[1] for c in crops]))[:, None])
+            torch.testing.assert_close(kept["logits"][candidates], direct["tamper_logits"], rtol=0, atol=1e-5)
+            starts = kept["starts"]
+            for a in kept["places"]:  # places never overlap
+                for b in kept["places"]:
+                    if a != b:
+                        self.assertFalse(np.all(np.abs(starts[a] - starts[b]) < np.asarray(shape)))
+            if volume["kind"] == "manipulated":
+                case = VolumeCase(self.store, volume, flip=False, grid=12, crop_mm=16., forced=0, random_centers=0,
+                                  rng=_rng(0), jitter_fraction=0.)
+                held = [int(c[2].sum()) >= case.tamper_threshold and c[2].any() for c in crops]
+                self.assertEqual(record["crops_holding_edit"], sum(held))
+                order = candidates[np.argsort(-kept["logits"][candidates].numpy(), kind="stable")]
+                position = {int(i): n for n, i in enumerate(candidates)}
+                first = next((n + 1 for n, i in enumerate(order) if held[position[int(i)]]), None)
+                self.assertEqual(record["first_edit_rank"], first)
+            else:
+                self.assertIsNone(record["places"])
+            with torch.inference_mode():  # the model reading the top places, recomputed directly
+                coarse = model.encode_coarse(torch.from_numpy(self.store.coarse(volume))[None, None])
+                pick = kept["places"][:3]
+                index = [list(candidates).index(i) for i in pick]
+                positions = torch.tensor(np.clip(centers[pick] / (np.asarray(SHAPE) - 1) * 2 - 1, -1, 1), dtype=torch.float32)
+                fused = model.fuse(coarse, {"tokens": direct["tokens"][index], "tamper_logits": direct["tamper_logits"][index]},
+                                   positions)
+            self.assertAlmostEqual(record["crop_chosen"]["3"]["tamper_probability"],
+                                   float(torch.sigmoid(fused["tamper_logit"])), places=5)
+
+    def test_scan_check_reproduces_the_model_then_compares_the_two_selections(self):
+        from rsvt.experiments import m3d_scan_check as scan
+        trained = scan.find_trained_run(self.parent)
+        self.assertEqual(trained["run"], self.RUN)
+        out = Path(self.tmp.name) / "scan_out"
+        events = []
+        store = M3DStore(self.fx.store, Path(self.tmp.name) / "cache_scan")
+        result = scan.scan_check(store, trained, out, device="cpu", batch=4, resamples=20, progress=events.append)
+        self.assertTrue(result["reproduction"]["match"])
+        self.assertEqual(result["test_volumes_opened"], 0)
+        records = json.loads((out / scan.VOLUMES).read_text(encoding="utf-8"))["records"]
+        self.assertEqual({r["volume_id"] for r in records}, {v["volume_id"] for v in self.validation.rows})
+        self.assertEqual(json.loads((out / scan.RESULT).read_text(encoding="utf-8"))["interpretation"],
+                         result["interpretation"])
+        self.assertEqual(set(result["detection"]), set(scan.SCORES))
+        for op in ("removal", "insertion"):
+            self.assertIn("16", result["finding"][op]["places_hold"])
+            self.assertIsNotNone(result["detection"]["crop_chosen_16"][op]["auroc"])
+        self.assertEqual(result["router_metrics"]["removal_auroc"], result["detection"]["router"]["removal"]["auroc"])
+        self.assertIn("16", result["crop_chosen_metrics"])
+        self.assertGreater(result["cost"]["crop_scan_gmac_per_scan_median"], 0)
+        self.assertTrue({"scan", "reproduction"} <= {e.get("stage") for e in events})
+        # A model that no longer gives its saved scores is not scanned.
+        training = Path(trained["folder"]) / "training"
+        saved = (training / "best_validation_predictions.json").read_text(encoding="utf-8")
+        rows = json.loads(saved)
+        rows[0]["tamper_probability"] = min(1., rows[0]["tamper_probability"] + .1)
+        store_mod.write_json(training / "best_validation_predictions.json", rows)
+        try:
+            with self.assertRaisesRegex(ValueError, "does not reproduce"):
+                scan.scan_check(store, trained, Path(self.tmp.name) / "scan_bad", device="cpu", resamples=5)
+            self.assertFalse(json.loads((Path(self.tmp.name) / "scan_bad" / scan.RESULT).read_text(
+                encoding="utf-8"))["reproduction"]["match"])
+        finally:
+            (training / "best_validation_predictions.json").write_text(saved, encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "no selected checkpoint"):
+            scan.find_trained_run(self.parent, str(Path(self.tmp.name) / "scan_out"))
+        with self.assertRaisesRegex(ValueError, "No training run"):
+            scan.find_trained_run(Path(self.tmp.name) / "nowhere")
+
+    def test_conclusions(self):
+        from rsvt.experiments.m3d_scan_check import interpret
+
+        def make(router, chosen, places, recall=(.5, .3)):
+            entry = lambda a: {"removal": {"auroc": a[0]}, "insertion": {"auroc": a[1]},
+                               "selection_auroc": None if None in a else sum(a) / 2}
+            detected = {"router": entry(router), "crop_chosen_16": entry(chosen), "largest_crop": entry((.6, .55))}
+            found = {op: {"places_touch": {"16": p}, "router_recall": r} for op, p, r in zip(("removal", "insertion"), places, recall)}
+            return found, detected
+        self.assertIn("raises the model's validation AUROC", interpret(*make((.66, .55), (.85, .78), (.9, .8))))
+        self.assertIn("Retrain the scan classifier", interpret(*make((.66, .55), (.68, .58), (.9, .8))))
+        self.assertIn("hard negatives", interpret(*make((.66, .55), (.65, .56), (.55, .35))))
+        self.assertIn("Too few", interpret(*make((.66, None), (.7, .6), (.9, .8))))
+
+    def test_localize_fetches_in_parallel_and_still_checks_every_box(self):
+        store = M3DStore(self.fx.store, Path(self.tmp.name) / "cache_parallel")
+        rows = store.manifest["volumes"]
+        events = []
+        store.localize(rows, progress=events.append, workers=3)
+        for key in {v["series_key"] for v in rows}:
+            np.testing.assert_array_equal(np.load(store.cache / "real" / (key + ".npy")), self.store.real(key))
+        for volume in rows:
+            if volume["kind"] == "manipulated":
+                self.assertTrue((store.cache / volume["box_file"]).exists())
+        self.assertEqual(events[-1]["series"], events[-1]["of"])
+        manipulated = next(v for v in rows if v["kind"] == "manipulated")
+        fresh = M3DStore(self.fx.store, Path(self.tmp.name) / "cache_wrong_box")
+        with self.assertRaisesRegex(ValueError, "Box checksum mismatch"):
+            fresh._fetch_box({**manipulated, "box_file_sha256": "0" * 64})
+        self.assertFalse((fresh.cache / manipulated["box_file"]).exists())
+
+    def test_notebook_runs_the_scan_check_instead_of_training(self):
+        from rsvt.training.m3d_notebook import M3DNotebookSession
+        root = Path(self.tmp.name)
+        common = dict(configuration=small_config(), epochs=2, learning_rate=1e-3, patience=0, seed=13,
+                      patients_train=2, patients_validation=1, generators=GENS, metadata_dir=self.fx.meta_dir,
+                      lidc_root=self.fx.lidc, enforce_drive=False, display_enabled=False,
+                      store_root=self.fx.store, cache_root=root / "nb_cache")
+        with self.assertRaisesRegex(ValueError, '"scan_check"'):
+            M3DNotebookSession(root / "project", REPO, run="scan", **common)
+        session = M3DNotebookSession(root / "project", REPO, run="scan_check", scan_model="auto", **common)
+        with mock.patch.object(trainer, "run_training", side_effect=AssertionError("trained")):
+            self.assertIsNone(session.train_when_ready())
+        with mock.patch.object(torch.cuda, "is_available", return_value=False):
+            self.assertIsNone(session.run_check())  # waits for a GPU
+        result = session.run_check(device="cpu", batch=4, resamples=10)
+        self.assertEqual(result["model"]["run"], self.RUN)
+        records = session.verify_saved()
+        for name in ("scan_check/scan_check.json", "scan_check/scan_check_volumes.json", "figures/scan_check.png"):
+            self.assertIn(name, records)
+        self.assertIn(f"Scan check of run {self.RUN} (epoch 2): " + result["interpretation"],
+                      (session.root / "run_overview.md").read_text(encoding="utf-8"))
+        training = M3DNotebookSession(root / "project", REPO, **common)
+        self.assertIsNone(training.run_scan_check())  # RUN = "train": skipped
+
+
 class BoxRuleAndLabelTail(unittest.TestCase):
     """Deeper boxes, inspected label tails and re-streaming under a new rule (25 Nov 2026)."""
 

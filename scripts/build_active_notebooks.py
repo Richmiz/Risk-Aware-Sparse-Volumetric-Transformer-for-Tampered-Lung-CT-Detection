@@ -27,6 +27,13 @@ same store back in full; every file a run opens is still checked when loaded.
 for 86% of removals and 83% of insertions on unseen patients), so `RUN` defaults to
 training again: run 3, whose crop network starts from the check's weights
 (`FINE_INIT = "auto"`) and whose epochs also score the check's 192 fixed validation pairs.
+
+30 Nov 2026: run 3's crop network worked (validation AUROC 0.93 / 0.87 with the edit's crop
+added) but its router found the edit in only 55% / 35% of scans (AUROC 0.66 / 0.55). `RUN`
+defaults to the scan check (section 12): the trained model's crop network scans every
+validation scan and chooses the crops, with no training (`SCAN_MODEL` names the run).
+Section 18 now waits for Drive to finish uploading before it releases the runtime: run 3's
+final summary and report were lost because the runtime was released first.
 """
 
 from copy import deepcopy
@@ -123,12 +130,15 @@ def training_notebook():
         'before training. This takes hours; keep the tab open.\n'
         '2. **Then on a GPU runtime** (Runtime → Change runtime type → L4): it opens the saved dataset (read back in full '
         'once; later runs skip that unless `RECHECK_DATASET = True`), reuses the checks and then does what `RUN` says. '
-        'The default, `RUN = "train"`, trains the model, its crop network starting from the weights of the latest passed '
-        'crop pretraining check (`FINE_INIT = "auto"`); `RUN = "pretrain_check"` repeats that check (roughly 1½ hours, '
-        'no training) and `RUN = "crop_check"` the crop learning check of 26 November.\n'
-        '3. **After a disconnect**, Run all again: it continues the unfinished training run with the code it started with.\n\n'
-        'When a run finishes and every saved file has been read back from Drive, the last cell releases the runtime so it '
-        'stops using compute units; the outputs stay visible.\n\n'
+        'The default, `RUN = "scan_check"`, loads the newest trained model and lets its crop network scan every '
+        'validation scan and choose the crops its scan classifier reads (about an hour, no training). `RUN = "train"` '
+        'trains the model, its crop network starting from the weights of the latest passed crop pretraining check '
+        '(`FINE_INIT = "auto"`); `RUN = "pretrain_check"` repeats that check (roughly 1½ hours, no training) and '
+        '`RUN = "crop_check"` the crop learning check of 26 November.\n'
+        '3. **After a disconnect**, Run all again with `RUN = "train"`: it continues the unfinished training run with the '
+        'code it started with.\n\n'
+        'When a run finishes and every saved file has been read back, the last cell waits for Google Drive to finish '
+        'uploading and then releases the runtime so it stops using compute units; the outputs stay visible.\n\n'
         'The project code is cloned from GitHub, and the exact commit is saved with each run. '
         'Every output saves automatically to project Drive and is read back against a checksum.\n\n'
         'With the default patient caps the download is about 300 LIDC-IDRI series from the public TCIA API (~33 GB) plus '
@@ -149,10 +159,12 @@ def training_notebook():
          '`RECHECK_DATASET = False` skips re-reading the whole saved dataset (about an hour) when an earlier run already '
          'read it back in full; set it to `True` to read it all again. With `RUN = "train"`, `FINE_INIT = "auto"` starts the '
          'crop network from the weights of the newest crop pretraining check that passed (section 12); `""` starts it from '
-         'random weights, and a run folder names one check.',
+         'random weights, and a run folder names one check. With `RUN = "scan_check"`, `SCAN_MODEL = "auto"` scans the '
+         'selected model of the newest training run that saved one; a run folder names another.',
          'PROJECT = "/content/drive/MyDrive/Research/LUNG-CT-SCAN"\n'
          f'REPOSITORY = "{REPOSITORY}"\n'
-         'RUN = "train"              # "train" = train; a check, no training: "pretrain_check" or "crop_check"\n'
+         'RUN = "scan_check"         # "train" = train; a check, no training: "scan_check", "pretrain_check", "crop_check"\n'
+         'SCAN_MODEL = "auto"        # scan check: the trained run to scan; "auto" = newest run with a selected model\n'
          'FINE_INIT = "auto"         # crop network start: "auto" = latest passed pretraining check; "" = random\n'
          'CODE_REF = "main"          # code for a new run; a resumed run keeps the commit it started with\n'
          'RESUME_SESSION = "auto"    # "auto" = continue the latest unfinished run; "" = new run; or a run folder\n'
@@ -180,7 +192,7 @@ def training_notebook():
          '    patience=EARLY_STOPPING_PATIENCE, seed=SEED, patients_train=PATIENTS_TRAIN,\n'
          '    patients_validation=PATIENTS_VALIDATION, generators=tuple(GENERATORS),\n'
          '    lidc_root=LIDC_ROOT or None, resume_session=RESUME_FOLDER, code_commit=RSVT_COMMIT, run=RUN,\n'
-         '    recheck_dataset=RECHECK_DATASET, fine_init=FINE_INIT)\n'
+         '    recheck_dataset=RECHECK_DATASET, fine_init=FINE_INIT, scan_model=SCAN_MODEL)\n'
          'print("Run folder in Drive:", session.root)\n'),
         ('hardware','5. Check the actual runtime and GPU',
          'Why: a server label is not proof of a GPU. This checks what PyTorch sees. Data preparation and the data checks '
@@ -219,18 +231,18 @@ def training_notebook():
          'Why: see parameters and compute. The 96³ view gives anatomy context and a router chooses K native-resolution crops; '
          'evidence is read only there. The table compares this with running the same encoder over the whole native volume.',
          'if session.has_store():\n    parameter_count = session.show_model()\n'),
-        ('crop_check','12. Check the crop network before training',
-         'Why: the second training run (26 Nov 2026) learned nothing. Its crop network never beat a constant guess, and '
-         'adding the edit\'s crop to a scan changed its score by at most 0.0007. With `RUN = "pretrain_check"` this runs '
-         'two short checks before another training run; with `RUN = "train"` nothing runs here. (1) It trains the model\'s crop network alone on up to '
-         '384 training pairs, each an edited crop and the same crop of its unedited scan, cut exactly as the model cuts its '
-         'crops. It then loads the weights into a fresh model and checks that the same validation crops (up to 192, unseen '
-         'patients) get the same scores. (2) It freezes the crop network, trains the rest of the model briefly, and scores '
-         'each unseen edited scan twice, with one crop swapped between edited and unedited: does the scan score rise with '
-         'the edited crop? On 27 Nov both passed (86% of removals, 83% of insertions), so run 3 starts its crop network '
-         'from those weights. Roughly 1½ hours on an L4. `RUN = "crop_check"` repeats the crop learning check of 26 Nov '
-         '(residual crops: AUROC 0.94 for removal, 0.75 for insertion on unseen patients). Expected output: a table, curves '
-         'and a one-line conclusion. No test data is opened.',
+        ('crop_check','12. Check the model without training',
+         'Why: run 3 (27 Nov 2026) showed where the model loses. With the edit\'s crop added it scored 0.93 for removal '
+         'and 0.87 for insertion (validation AUROC), but its router, which picks crops from a 96³ view, found the edit in '
+         'only 55% and 35% of scans, so the model as it runs scored 0.66 and 0.55. With `RUN = "scan_check"` (the default) '
+         'this loads the selected model of the newest training run (`SCAN_MODEL`), checks that it reproduces its saved '
+         'validation scores, and lets its crop network scan every validation scan: overlapping crops, half a crop apart, '
+         'over the whole body. It reports how often the crop network\'s top places hold the edit compared with the '
+         'router, and the model\'s AUROC when it reads those places instead of the router\'s crops, with no retraining, '
+         'plus the compute per scan. About an hour on an L4, most of it copying the validation scans from Drive. '
+         '`RUN = "pretrain_check"` repeats the crop pretraining check of 27 Nov and `RUN = "crop_check"` the crop learning '
+         'check of 26 Nov; with `RUN = "train"` nothing runs here. Expected output: a table, a figure and a one-line '
+         'conclusion. No test data is opened.',
          'check = session.run_check() if session.has_store() else None\n'),
         ('training','13. Train and watch the epoch results',
          'Why: learn from training volumes and monitor validation volumes. On a GPU runtime with `RUN = "train"` this '
@@ -259,22 +271,29 @@ def training_notebook():
          'Why: keep an independent final check. Test patients are not acquired or opened by this notebook.',
          'session.show_test_status()\n'),
         ('saved','17. Verify that the results are saved',
-         'Why: confirm Drive storage by reading files back against checksums. Expected output: **Saved and verified** and the session path.',
+         'Why: confirm storage by reading every saved file back against its checksum through the Drive connection. Google '
+         'Drive uploads those files in the background; section 18 waits for that to finish. Expected output: **Saved and '
+         'verified** and the session path.',
          'persistence_receipt = session.verify_saved()\nprint("Run folder:", session.root)\n'),
         ('shutdown','18. Release the runtime',
          'Why: an idle runtime keeps using compute units until Colab disconnects it. This runs only after section 17 has '
-         'read every saved file back, so nothing is lost; the outputs above stay visible. If an earlier cell failed, Run all '
-         'stopped there and the runtime is kept so you can see the error. Set `SHUTDOWN_WHEN_DONE = False` to keep it.',
+         'read every saved file back. It first waits until Google Drive has uploaded everything (on 27 Nov run 3\'s final '
+         'summary and report were lost because the runtime was released before the upload finished), then releases the '
+         'runtime; the outputs above stay visible. If an earlier cell failed, Run all stopped there and the runtime is kept '
+         'so you can see the error. Set `SHUTDOWN_WHEN_DONE = False` to keep it.',
          'if SHUTDOWN_WHEN_DONE:\n'
          '    try:\n'
-         '        from google.colab import runtime\n'
+         '        from google.colab import drive, runtime\n'
          '    except ImportError:\n'
          '        print("Not running in Colab; nothing to release.")\n'
          '    else:\n'
+         '        print("Waiting for Google Drive to finish uploading…")\n'
+         '        drive.flush_and_unmount()  # returns once every pending write has reached Drive\n'
          '        print("Everything is saved and verified in Drive. Releasing the runtime now.")\n'
          '        runtime.unassign()\n'
          'else:\n'
-         '    print("Runtime kept (SHUTDOWN_WHEN_DONE = False). Disconnect it when done to stop using compute units.")\n')]
+         '    print("Runtime kept (SHUTDOWN_WHEN_DONE = False). Wait a few minutes before disconnecting so Google Drive "\n'
+         '          "can finish uploading, then disconnect to stop using compute units.")\n')]
     for name,title,description,code in sections:
         cells.extend([cell('markdown','## '+title+'\n\n'+description+'\n',name+'-description'),cell('code',code,name)])
     return {'nbformat':4,'nbformat_minor':5,'metadata':{

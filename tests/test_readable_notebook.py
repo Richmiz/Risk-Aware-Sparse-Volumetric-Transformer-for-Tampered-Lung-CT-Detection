@@ -137,8 +137,11 @@ class NotebookSourceTests(unittest.TestCase):
         names=[name for name,_ in code]
         self.assertEqual(names[names.index('crop_check')+1],'training')  # the check comes before training
         cells=dict(code)
-        self.assertIn('RUN = "train"',cells['settings'])  # 27 Nov (evening): the checks passed, so run 3 trains
-        self.assertIn('FINE_INIT = "auto"',cells['settings'])  # its crop network starts from the passed check
+        # 30 Nov: run 3's router missed most edits, so the default scans its model and lets the crop network choose crops
+        self.assertIn('RUN = "scan_check"',cells['settings'])
+        self.assertIn('SCAN_MODEL = "auto"',cells['settings'])
+        self.assertIn('scan_model=SCAN_MODEL',cells['session'])
+        self.assertIn('FINE_INIT = "auto"',cells['settings'])  # training still starts from the passed pretraining check
         self.assertIn('fine_init=FINE_INIT',cells['session'])
         self.assertIn('run=RUN',cells['session'])
         self.assertIn('RECHECK_DATASET = False',cells['settings'])  # 27 Nov: skip the hour-long full dataset read-back
@@ -154,6 +157,8 @@ class NotebookSourceTests(unittest.TestCase):
         self.assertIn('SHUTDOWN_WHEN_DONE = True',dict(code)['settings'])
         release=dict(code)['shutdown']
         self.assertIn('if SHUTDOWN_WHEN_DONE:',release); self.assertIn('runtime.unassign()',release)
+        # 30 Nov: wait for Drive's uploads before releasing (run 3's final files were lost without this)
+        self.assertLess(release.index('drive.flush_and_unmount()'),release.index('runtime.unassign()'))
         printed=[]
         with patch('builtins.print',lambda *a,**k:printed.append(' '.join(map(str,a)))):
             exec(compile(release,'shutdown','exec'),{'SHUTDOWN_WHEN_DONE':True})  # outside Colab: no release, no error

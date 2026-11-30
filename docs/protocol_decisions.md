@@ -176,6 +176,24 @@ before that training it did not respond at all. Both checks give the edit's loca
 | Router, objective, schedule, learning rate, checkpoint rule | Unchanged | As in run 2 |
 | Paired crop loss in joint training | Deferred | Unchanged: tested only if the fixed pairs degrade during run 3 |
 
+## Amendment 30 November 2026 — run 3 result and the scan check
+
+Run 3 (`c2f_20261127T120709_566644Z`, commit `2a2fdf4`) stopped after epoch 20 and selected epoch 12. On validation
+the model as it runs scored AUROC 0.660 for removal (95% interval 0.595–0.717) and 0.547 for insertion (0.467–0.622);
+with the edit's crop added, 0.932 and 0.872. The router's 16 crops reached the edit in 55% of removal and 35% of
+insertion scans, and scans whose crops reached it still scored only about 0.68. The fixed pairs stayed at 98–100% /
+91–94% in every epoch. The run's final summary, report and receipts were lost when section 18 released the runtime
+before Drive had uploaded them; the values come from the epoch-12 files that were saved.
+
+| Decision | Status | Rule |
+|---|---|---|
+| Paired crop loss in joint training | Dropped | The fixed pairs did not degrade in run 3 |
+| Next GPU run | Changed | `RUN = "scan_check"` (notebook default): no training. The selected model of the newest training run (`SCAN_MODEL = "auto"`) must reproduce its saved validation scores (≤ 0.001), then its crop network scores crops on a half-crop lattice over each validation scan (body test on the scan's own coarse view) and the trained fusion reads the top 16 / 32 distinct places instead of the router's crops |
+| What decides run 4 | Added (exploratory) | Top 16 places raise the mean of removal and insertion AUROC by ≥ 0.10: crop-network selection replaces the router and the scan classifier is retrained on it. They reach the edit ≥ 15 points more often than the router but gain less: retrain the scan classifier on them before judging. Otherwise: hard negatives for the crop network first |
+| Releasing the runtime | Changed | Section 18 waits for `drive.flush_and_unmount()` before `runtime.unassign()`; section 17's read-back goes through the Drive mount's local copies and cannot see the upload |
+| Local copy of the data | Changed | Series and box files are fetched from Drive with eight threads; every file is still checked against its checksum |
+| Compute claim | Open | Whole-scan crop scoring is not sparse; the scan check reports its multiply-accumulates per scan next to the model's, for the comparison with dense baselines |
+
 Kelanjutan QA 13 November: run `qa_20261113T005049_219029Z` telah direview dari
 Drive. Semua 103 file metadata cocok checksum; 300 hash header sampel cocok F01;
 123 preview tercatat (110 train/13 validation), 25 titik test dikecualikan.
