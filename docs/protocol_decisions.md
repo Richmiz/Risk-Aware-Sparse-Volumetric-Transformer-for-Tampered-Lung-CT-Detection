@@ -194,6 +194,21 @@ before Drive had uploaded them; the values come from the epoch-12 files that wer
 | Local copy of the data | Changed | Series and box files are fetched from Drive with eight threads; every file is still checked against its checksum |
 | Compute claim | Open | Whole-scan crop scoring is not sparse; the scan check reports its multiply-accumulates per scan next to the model's, for the comparison with dense baselines |
 
+## Amendment 30 November 2026 (evening) — scan check result and hard negatives
+
+The scan check (`c2f_20261130T090742_510047Z`, commit `6d54eef`) reproduced run 3's validation scores exactly. The crop
+network's top 16 places reached the edit in 87% of removal and 75% of insertion scans (router 55% and 35%), and the
+edit's median rank was 6 of about 2,250 crops. But every authentic scan held crops scored as near certain: the largest
+crop score gave AUROC 0.59 (0.51–0.66) for removal and 0.72 (0.67–0.76) for insertion, and run 3's scan classifier
+reading the top 16 places 0.56 and 0.67. The whole-scan scan cost 7.7 TMAC per scan, 106 times the model's.
+
+| Decision | Status | Rule |
+|---|---|---|
+| Scan check conclusion | Corrected | Its saved conclusion ("retrain the scan classifier on crop-chosen crops") ignored the largest crop score. A largest-crop selection AUROC below 0.75 now leads to hard negatives first |
+| Next GPU run | Changed | `RUN = "hard_negative_check"` (notebook default): only the crop network of the selected model is fine-tuned, on edited site crops and their unedited twins from training patients (weights 1/2, 1/4) and the top 16 places of each unedited training scan (weight 1/4), mined twice with the current network; validation is only scanned, before and after |
+| What decides run 4 | Changed (exploratory) | Largest crop score AUROC ≥ 0.80 for both operations with the fixed validation pairs within 10 points of their start: run 4 trains the scan classifier on the crop network's top places from these weights. A rise of ≥ 0.05: more rounds first. Fixed pairs down by more than 10 points: lower the negative weight |
+| Compute claim | Open | Unchanged; a cheaper first pass is needed if whole-scan crop scoring stays |
+
 Kelanjutan QA 13 November: run `qa_20261113T005049_219029Z` telah direview dari
 Drive. Semua 103 file metadata cocok checksum; 300 hash header sampel cocok F01;
 123 preview tercatat (110 train/13 validation), 25 titik test dikecualikan.

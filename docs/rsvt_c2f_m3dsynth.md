@@ -458,14 +458,82 @@ choosing crops; it is not a detection result. Scanning the whole scan is not spa
 its cost per scan is reported next to the model's, for the comparison with dense
 baselines.
 
+### Result (30 November 2026)
+
+L4 GPU, commit `6d54eef`, run `c2f_20261130T090742_510047Z`, run 3's epoch 12: 24
+minutes including the copy of the 103 validation series. The loaded model gave its
+saved validation scores exactly (largest difference 0.0). Median 2,276 candidate crops
+per scan. No test volume was opened.
+
+| Measure (validation; 95% intervals resample patients) | Removal | Insertion |
+|---|---|---|
+| Chosen crops reach the edit: router's 16 / crop network's top 16 / top 64 | 55% / 87% / 100% | 35% / 75% / 97% |
+| Top 16 places hold the edit (the training label's share) | 80% | 67% |
+| The edit is the single highest-scoring crop | 34% | 36% |
+| Rank of the first crop that holds the edit, median | 6 | 6 |
+| AUROC, router's crops (run 3 as it runs) | 0.66 (0.60–0.72) | 0.55 (0.46–0.62) |
+| AUROC, run 3's model reading the top 16 places | 0.56 (0.48–0.64) | 0.67 (0.62–0.72) |
+| AUROC, largest crop score alone | 0.59 (0.51–0.66) | 0.72 (0.67–0.76) |
+| AUROC, router's crops plus the edit's crop (diagnostic) | 0.93 | 0.87 |
+
+* The crop network finds the edits: it ranks the edit near the top of about 2,250 crops.
+  But every authentic scan holds crops it scores as near certain (median top logit 3.8,
+  probability about 0.98; 90th percentile 7.7). Even on scans where the edit is the top
+  crop, its score beats the top crops of authentic scans with AUROC only 0.67 for
+  removal and 0.86 for insertion. Pix2pix edits are rarely the top crop (4% of removals,
+  10% of insertions); diffusion insertions most often (64%).
+* The 0.93 / 0.87 with the edit's crop added compared the edit with one crop of each
+  authentic scan; a detector must beat the most suspicious of about 2,250.
+* The check's saved conclusion ("retrain the scan classifier on crop-chosen crops") was
+  wrong: its rule looked only at whether the chosen crops reached the edit. The largest
+  crop score needs no fusion, so a retrained scan classifier cannot be expected to get
+  far beyond 0.59 / 0.72. The rule now sends such a result to hard negatives first.
+* Cost: about 7.7 TMAC per scan, 106 times the model's 64 GMAC, and 2.9 s per scan on
+  the L4. If whole-scan crop scoring becomes the method, the claim of lower compute than
+  dense baselines does not hold without a cheaper first pass.
+
+## Hard-negative check
+
+`src/rsvt/experiments/m3d_hard_negative_check.py` (`RUN = "hard_negative_check"`, the
+notebook default from the evening of 30 Nov) fine-tunes only the crop network of a
+trained run's selected model (`SCAN_MODEL`); the router, fusion and heads are untouched
+and nothing is trained on validation scans.
+
+- Mining: each training patient's unedited (authentic) scan is scanned as in the scan
+  check, and its 16 highest-scoring distinct places become hard negatives. Every crop of
+  an unedited scan is a true negative.
+- Training: the pretraining check's edited site crops from training patients (label 1,
+  384 per operation) and their unedited twins (label 0), plus hard negatives (label 0,
+  shifted by up to an eighth of the crop and flipped). Loss weights: edited 1/2, unedited
+  twins 1/4, hard negatives 1/4, so the edits keep half the weight. Two rounds of mining
+  and 1,500 steps each (learning rate 3e-4, warmup then cosine); negatives accumulate
+  and the second round mines with the updated network.
+- Validation, before and after: every validation scan is scanned (largest crop score
+  AUROC per operation with patient-level intervals, top places holding the edit, the
+  edit's rank); the pretraining check's fixed validation pairs are scored, so a network
+  that buys specificity by losing the edits shows it; and the top 8 places of each
+  authentic scan are described: on a real-nodule site (where removals were made), on a
+  healthy site (where insertions were made), partly outside the scan, on the first or
+  last slices, each next to its rate among all candidate crops.
+- The fine-tuned weights are saved with a receipt. Run 3's scan classifier is not
+  retrained, so its score on the top places is reported for reference only.
+
+Conclusion rules (exploratory): the fixed pairs fall by more than 10 points for an
+operation → the negatives cost the edits, weight them less; the largest crop score
+reaches AUROC 0.80 for both operations → run 4 trains the scan classifier on the crop
+network's top places, starting from these weights; it rises by 0.05 or more → more
+rounds and a look at the remaining false alarms; otherwise → look at what the false
+alarms are before more training.
+
 ## Running it
 
 Open `notebooks/01_RSVT_TRAINING.ipynb` in Colab from GitHub and use Run all. On a
-GPU, `RUN` chooses what the run does: `"scan_check"` (the default since 30 Nov) runs
-the scan check in section 12 on the model `SCAN_MODEL` names; `"train"` trains in
-section 13, its crop network starting from the latest passed pretraining check
-(`FINE_INIT = "auto"`; `""` starts from random weights); `"pretrain_check"` and
-`"crop_check"` run the earlier checks in section 12. Only `"train"` trains.
+GPU, `RUN` chooses what the run does: `"hard_negative_check"` (the default since the
+evening of 30 Nov) and `"scan_check"` run those checks in section 12 on the model
+`SCAN_MODEL` names; `"train"` trains in section 13, its crop network starting from the
+latest passed pretraining check (`FINE_INIT = "auto"`; `""` starts from random
+weights); `"pretrain_check"` and `"crop_check"` run the earlier checks in section 12.
+Only `"train"` trains the full model.
 With `RUN = "train"`, section 3 continues the latest unfinished training
 run when there is one (`RESUME_SESSION = "auto"`), checking out the commit that
 run started with; otherwise it clones the public repository at `CODE_REF`. Section

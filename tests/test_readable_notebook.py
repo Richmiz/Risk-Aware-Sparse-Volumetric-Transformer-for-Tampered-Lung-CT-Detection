@@ -137,8 +137,8 @@ class NotebookSourceTests(unittest.TestCase):
         names=[name for name,_ in code]
         self.assertEqual(names[names.index('crop_check')+1],'training')  # the check comes before training
         cells=dict(code)
-        # 30 Nov: run 3's router missed most edits, so the default scans its model and lets the crop network choose crops
-        self.assertIn('RUN = "scan_check"',cells['settings'])
+        # 30 Nov: the crop network found the edits but flagged unedited tissue too, so the default trains it on hard negatives
+        self.assertIn('RUN = "hard_negative_check"',cells['settings'])
         self.assertIn('SCAN_MODEL = "auto"',cells['settings'])
         self.assertIn('scan_model=SCAN_MODEL',cells['session'])
         self.assertIn('FINE_INIT = "auto"',cells['settings'])  # training still starts from the passed pretraining check

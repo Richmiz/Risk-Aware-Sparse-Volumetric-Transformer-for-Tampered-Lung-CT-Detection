@@ -34,7 +34,7 @@ RUNS_RELATIVE = "outputs/rsvt_training"
 METADATA_RELATIVE = "data/raw/m3dsynth/metadata"
 UID_MAP_RELATIVE = "reports/supplementary/data_label_audit_20261111/metadata_review_v2/m3dsynth_source_groups.csv"
 # What a GPU runtime does: train the model, or run one of the checks (no training).
-RUNS = ("train", "crop_check", "pretrain_check", "scan_check")
+RUNS = ("train", "crop_check", "pretrain_check", "scan_check", "hard_negative_check")
 
 
 class M3DNotebookSession:
@@ -46,7 +46,8 @@ class M3DNotebookSession:
         if run not in RUNS:
             raise ValueError("RUN must be one of: " + ", ".join(f'"{r}"' for r in RUNS))
         self.run = run
-        # RUN = "scan_check": the training run whose selected model is scanned ("auto" = the newest that saved one).
+        # RUN = "scan_check" / "hard_negative_check": the training run whose selected model is used
+        # ("auto" = the newest that saved one).
         self.scan_model = scan_model
         # False: skip the full read-back of a saved store that an earlier run already read back in full.
         self.recheck_dataset = recheck_dataset
@@ -631,6 +632,8 @@ class M3DNotebookSession:
             return self.run_pretrain_check(**settings)
         if self.run == "scan_check":
             return self.run_scan_check(**settings)
+        if self.run == "hard_negative_check":
+            return self.run_hard_negative_check(**settings)
         self._html('<p>No check in this run (RUN = "train"); training follows in the next section.</p>')
         return None
 
@@ -889,6 +892,7 @@ class M3DNotebookSession:
             axes[0].axhline(found[op]["router_recall"], color=line.get_color(), linestyle=":",
                             label=f"{op}: router's 16 crops")
         axes[0].set(title="Edit among the crop network's top places", xlabel="Places (K)", ylim=(0, 1), xscale="log")
+        axes[0].minorticks_off()
         axes[0].set_xticks(ks, [str(k) for k in ks])
         names = list(labels)
         for j, op in enumerate(operations):
@@ -904,6 +908,106 @@ class M3DNotebookSession:
             axis.legend(fontsize=7)
         figure.tight_layout()
         self._figure(figure, "scan_check.png")
+        plt.close(figure)
+        return rows
+
+    def run_hard_negative_check(self, *, device=None, **settings):
+        """With RUN = "hard_negative_check": fine-tune a trained model's crop network on its own false alarms."""
+        if self.run != "hard_negative_check":
+            self._html(f'<p>Hard-negative check skipped (RUN = "{self.run}").</p>')
+            return None
+        device = device or ("cuda" if torch.cuda.is_available() else None)
+        if device is None:
+            self._html("<p><b>No GPU in this runtime, so the hard-negative check waits.</b> Switch to a GPU runtime "
+                       "(Runtime → Change runtime type → L4) and Run all.</p>")
+            return None
+        from rsvt.experiments import m3d_hard_negative_check as check
+        from rsvt.experiments import m3d_scan_check as scan
+        trained = scan.find_trained_run(self.project / RUNS_RELATIVE, self.scan_model)
+        if self.display_enabled:
+            from IPython.display import HTML, display
+            self._handles["status"] = display(HTML(f"<p>Loading the selected model of run {escape(trained['run'])}…</p>"),
+                                              display_id=True)
+        folder = self.root / "hard_negative_check"
+        result = check.hard_negative_check(self._store(), trained, folder, device=device,
+                                           progress=self._progress_printer("[hard negatives]"), **settings)
+        for name in (check.RESULT, check.VOLUMES, check.WEIGHTS, check.WEIGHTS + ".json"):
+            self.artifacts["hard_negative_check/" + name] = {"sha256": sha256_path(folder / name)}
+        self.show_hard_negative_check(result)
+        return result
+
+    def show_hard_negative_check(self, result):
+        import matplotlib.pyplot as plt
+        percent = lambda v: "—" if v is None else f"{100 * v:.0f}%"
+        number = lambda v: "—" if v is None else f"{v:.2f}"
+        operations = ("removal", "insertion")
+        before, after = result["before"], result["after"]
+
+        def change(value):
+            return " / ".join(f"{value(before, op)} → {value(after, op)}" for op in operations)
+
+        def auroc(state, op, name="largest_crop"):
+            entry = state["detection"][name][op]
+            ci = entry["ci95"]
+            return number(entry["auroc"]) + (f" [{ci[0]:.2f}–{ci[1]:.2f}]" if ci else "")
+        finding = lambda key, k=None: (lambda state, op: percent(
+            None if not state["finding"].get(op) else (state["finding"][op][key][k] if k else state["finding"][op][key])))
+        pairs = lambda state, op: percent((state["fixed_pairs"].get(op) or {}).get("paired_accuracy"))
+        model, data, settings = result["model"], result["data"], result["settings"]
+        rows = [("Crop network fine-tuned", f"from run {model['run']}, selected epoch {model['epoch']}"),
+                ("Training", f"{sum(data['positive_pairs'].values())} edited site crops with their unedited twins "
+                             f"({data['positive_patients']} patients) + hard negatives from {data['mining_scans']} unedited "
+                             f"training scans; {settings['rounds']} rounds × {settings['steps_per_round']} steps"),
+                ("Largest crop score AUROC, before → after (removal / insertion)", change(auroc)),
+                ("Top 16 places hold the edit, before → after (removal / insertion)", change(finding("places_hold", "16"))),
+                ("The edit is the single top crop, before → after (removal / insertion)", change(finding("edit_is_top_crop"))),
+                ("Fixed validation pairs ordered correctly, before → after (removal / insertion)", change(pairs)),
+                ("Authentic scans: top crop logit, median, before → after",
+                 f"{number(before['authentic_top_logit_median'])} → {number(after['authentic_top_logit_median'])}"),
+                ("Run 3's scan classifier reading the top 16 places (not retrained), before → after",
+                 change(lambda state, op: auroc(state, op, "crop_chosen_16")))]
+        names = {"real_nodule_site": "on a real-nodule site (where removals were made)",
+                 "healthy_site": "on a healthy site (where insertions were made)",
+                 "partly_outside_scan": "partly outside the scan", "end_slices": "on the first or last slices"}
+        for name, label in names.items():
+            b, a = before["false_alarms"][name], after["false_alarms"][name]
+            rows.append((f"Authentic scans' top {settings['described_top_places']} places {label}: before → after "
+                         "(all crops)", f"{percent(b['top_places'])} → {percent(a['top_places'])} "
+                                        f"({percent(b['all_candidates'])})"))
+        for item in result["rounds"]:
+            rows.append((f"Round {item['round']}: mined negatives, median logit (top crop of each unedited scan)",
+                         f"{item['mining']['negatives']}, {number(item['mining']['negative_logit_median'])} "
+                         f"({number(item['mining']['top_logit_median'])})"))
+        rows.append(("Conclusion", result["interpretation"]))
+        self._html("<h3>Hard negatives for the crop network (train/validation only)</h3>" + table_html(["Check", "Result"], rows)
+                   + "<p>Hard negatives are the crops the network scores highest in unedited training scans. Brackets are "
+                     "95% intervals that resample whole patients; 0.5 = chance. The run's scan classifier is not retrained "
+                     "here, so its row is for reference only. Validation scans are only scored, never trained on.</p>")
+        figure, axes = plt.subplots(1, 2, figsize=(12, 3.8))
+        offset = 0
+        for item in result["rounds"]:
+            steps = [offset + p["step"] for p in item["curve"]]
+            for key, style in (("edited", "-"), ("unedited", "--"), ("hard", ":")):
+                axes[0].plot(steps, [p[key] for p in item["curve"]], style, color={"edited": "C3", "unedited": "C0",
+                                                                                     "hard": "C2"}[key],
+                             label=key if item["round"] == 1 else None)
+            offset = steps[-1] if steps else offset
+            axes[0].axvline(offset, color="grey", linewidth=.5)
+        axes[0].set(title="Training loss (BCE) by round", xlabel="Step")
+        for j, (state, label) in enumerate(((before, "before"), (after, "after"))):
+            entries = [state["detection"]["largest_crop"][op] for op in operations]
+            values = [e["auroc"] if e["auroc"] is not None else np.nan for e in entries]
+            errors = np.array([[v - e["ci95"][0], e["ci95"][1] - v] if e["ci95"] else [0, 0]
+                               for v, e in zip(values, entries)]).T
+            axes[1].bar(np.arange(2) + (j - .5) * .38, values, .38, yerr=errors, capsize=3, label=label)
+        axes[1].set_xticks(range(2), operations)
+        axes[1].axhline(.5, color="grey", linestyle=":")
+        axes[1].set(title="Largest crop score: AUROC against authentic scans", ylim=(0, 1))
+        for axis in axes:
+            axis.grid(alpha=.2)
+            axis.legend(fontsize=8)
+        figure.tight_layout()
+        self._figure(figure, "hard_negative_check.png")
         plt.close(figure)
         return rows
 
@@ -1054,6 +1158,11 @@ class M3DNotebookSession:
         if scan.exists():
             record = json.loads(scan.read_text(encoding="utf-8"))
             text += (f"Scan check of run {record['model']['run']} (epoch {record['model']['epoch']}): "
+                     + record["interpretation"] + "\n\n")
+        negatives = self.root / "hard_negative_check" / "hard_negative_check.json"
+        if negatives.exists():
+            record = json.loads(negatives.read_text(encoding="utf-8"))
+            text += (f"Hard-negative check of run {record['model']['run']} (epoch {record['model']['epoch']}): "
                      + record["interpretation"] + "\n\n")
         text += "Test volumes acquired/opened: 0.\n"
         (self.root / "run_overview.md").write_text(text, encoding="utf-8")

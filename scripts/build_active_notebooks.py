@@ -34,6 +34,11 @@ defaults to the scan check (section 12): the trained model's crop network scans 
 validation scan and chooses the crops, with no training (`SCAN_MODEL` names the run).
 Section 18 now waits for Drive to finish uploading before it releases the runtime: run 3's
 final summary and report were lost because the runtime was released first.
+
+30 Nov 2026 (later): the scan check found the edits (top 16 places held them in 87% / 75%
+of scans) but authentic scans held crops scored as high (largest crop score AUROC 0.59 /
+0.72). `RUN` defaults to the hard-negative check: the crop network is fine-tuned on its own
+false alarms in unedited training scans, and the validation scans are scanned before and after.
 """
 
 from copy import deepcopy
@@ -130,8 +135,10 @@ def training_notebook():
         'before training. This takes hours; keep the tab open.\n'
         '2. **Then on a GPU runtime** (Runtime → Change runtime type → L4): it opens the saved dataset (read back in full '
         'once; later runs skip that unless `RECHECK_DATASET = True`), reuses the checks and then does what `RUN` says. '
-        'The default, `RUN = "scan_check"`, loads the newest trained model and lets its crop network scan every '
-        'validation scan and choose the crops its scan classifier reads (about an hour, no training). `RUN = "train"` '
+        'The default, `RUN = "hard_negative_check"`, loads the newest trained model and fine-tunes only its crop '
+        'network on the crops it wrongly flags in unedited training scans, then scans every validation scan before and '
+        'after (roughly 1–1½ hours). `RUN = "scan_check"` only scans the validation scans and lets the crop network '
+        'choose the crops its scan classifier reads (about 25 minutes, no training). `RUN = "train"` '
         'trains the model, its crop network starting from the weights of the latest passed crop pretraining check '
         '(`FINE_INIT = "auto"`); `RUN = "pretrain_check"` repeats that check (roughly 1½ hours, no training) and '
         '`RUN = "crop_check"` the crop learning check of 26 November.\n'
@@ -159,12 +166,13 @@ def training_notebook():
          '`RECHECK_DATASET = False` skips re-reading the whole saved dataset (about an hour) when an earlier run already '
          'read it back in full; set it to `True` to read it all again. With `RUN = "train"`, `FINE_INIT = "auto"` starts the '
          'crop network from the weights of the newest crop pretraining check that passed (section 12); `""` starts it from '
-         'random weights, and a run folder names one check. With `RUN = "scan_check"`, `SCAN_MODEL = "auto"` scans the '
-         'selected model of the newest training run that saved one; a run folder names another.',
+         'random weights, and a run folder names one check. With `RUN = "hard_negative_check"` or `"scan_check"`, '
+         '`SCAN_MODEL = "auto"` uses the selected model of the newest training run that saved one; a run folder names '
+         'another.',
          'PROJECT = "/content/drive/MyDrive/Research/LUNG-CT-SCAN"\n'
          f'REPOSITORY = "{REPOSITORY}"\n'
-         'RUN = "scan_check"         # "train" = train; a check, no training: "scan_check", "pretrain_check", "crop_check"\n'
-         'SCAN_MODEL = "auto"        # scan check: the trained run to scan; "auto" = newest run with a selected model\n'
+         'RUN = "hard_negative_check"  # or "train"; checks without full training: "scan_check", "pretrain_check", "crop_check"\n'
+         'SCAN_MODEL = "auto"        # checks: the trained run they use; "auto" = newest run with a selected model\n'
          'FINE_INIT = "auto"         # crop network start: "auto" = latest passed pretraining check; "" = random\n'
          'CODE_REF = "main"          # code for a new run; a resumed run keeps the commit it started with\n'
          'RESUME_SESSION = "auto"    # "auto" = continue the latest unfinished run; "" = new run; or a run folder\n'
@@ -231,18 +239,20 @@ def training_notebook():
          'Why: see parameters and compute. The 96³ view gives anatomy context and a router chooses K native-resolution crops; '
          'evidence is read only there. The table compares this with running the same encoder over the whole native volume.',
          'if session.has_store():\n    parameter_count = session.show_model()\n'),
-        ('crop_check','12. Check the model without training',
-         'Why: run 3 (27 Nov 2026) showed where the model loses. With the edit\'s crop added it scored 0.93 for removal '
-         'and 0.87 for insertion (validation AUROC), but its router, which picks crops from a 96³ view, found the edit in '
-         'only 55% and 35% of scans, so the model as it runs scored 0.66 and 0.55. With `RUN = "scan_check"` (the default) '
-         'this loads the selected model of the newest training run (`SCAN_MODEL`), checks that it reproduces its saved '
-         'validation scores, and lets its crop network scan every validation scan: overlapping crops, half a crop apart, '
-         'over the whole body. It reports how often the crop network\'s top places hold the edit compared with the '
-         'router, and the model\'s AUROC when it reads those places instead of the router\'s crops, with no retraining, '
-         'plus the compute per scan. About an hour on an L4, most of it copying the validation scans from Drive. '
-         '`RUN = "pretrain_check"` repeats the crop pretraining check of 27 Nov and `RUN = "crop_check"` the crop learning '
-         'check of 26 Nov; with `RUN = "train"` nothing runs here. Expected output: a table, a figure and a one-line '
-         'conclusion. No test data is opened.',
+        ('crop_check','12. Check the model without training it',
+         'Why: run 3 (27 Nov 2026) scored 0.93 for removal and 0.87 for insertion (validation AUROC) with the edit\'s crop '
+         'added, but its router found the edit in only 55% and 35% of scans. The scan check (30 Nov) let the crop network '
+         'choose instead: its top 16 places held the edit in 87% and 75% of scans, but authentic scans held crops it scored '
+         'as high, so its largest crop score separated edited from authentic scans with AUROC only 0.59 and 0.72. With '
+         '`RUN = "hard_negative_check"` (the default) this loads the selected model of the newest training run '
+         '(`SCAN_MODEL`) and fine-tunes only its crop network: in two rounds it scans every unedited training scan, keeps '
+         'the 16 places it scores highest in each as hard negatives, and trains on them together with edited crops and '
+         'their unedited twins from training patients. Every validation scan is scanned before and after: the largest '
+         'crop score\'s AUROC, how often the top places hold the edit, the fixed validation pairs (the edits must not be '
+         'lost) and where the false alarms of authentic scans sit (real nodules, scan edges). Roughly 1–1½ hours on an L4. '
+         '`RUN = "scan_check"` repeats the scan check; `"pretrain_check"` and `"crop_check"` the checks of 27 and 26 Nov; '
+         'with `RUN = "train"` nothing runs here. Expected output: a table, a figure and a one-line conclusion. No test '
+         'data is opened.',
          'check = session.run_check() if session.has_store() else None\n'),
         ('training','13. Train and watch the epoch results',
          'Why: learn from training volumes and monitor validation volumes. On a GPU runtime with `RUN = "train"` this '

@@ -1592,16 +1592,116 @@ class ScanCheck(unittest.TestCase):
     def test_conclusions(self):
         from rsvt.experiments.m3d_scan_check import interpret
 
-        def make(router, chosen, places, recall=(.5, .3)):
+        def make(router, chosen, places, recall=(.5, .3), largest=(.8, .8)):
             entry = lambda a: {"removal": {"auroc": a[0]}, "insertion": {"auroc": a[1]},
                                "selection_auroc": None if None in a else sum(a) / 2}
-            detected = {"router": entry(router), "crop_chosen_16": entry(chosen), "largest_crop": entry((.6, .55))}
+            detected = {"router": entry(router), "crop_chosen_16": entry(chosen), "largest_crop": entry(largest)}
             found = {op: {"places_touch": {"16": p}, "router_recall": r} for op, p, r in zip(("removal", "insertion"), places, recall)}
             return found, detected
         self.assertIn("raises the model's validation AUROC", interpret(*make((.66, .55), (.85, .78), (.9, .8))))
         self.assertIn("Retrain the scan classifier", interpret(*make((.66, .55), (.68, .58), (.9, .8))))
         self.assertIn("hard negatives", interpret(*make((.66, .55), (.65, .56), (.55, .35))))
         self.assertIn("Too few", interpret(*make((.66, None), (.7, .6), (.9, .8))))
+        # 30 Nov: the edits are reached, but authentic scans hold crops scored as high (the scan check's result).
+        found_but_flagged = interpret(*make((.66, .55), (.56, .67), (.87, .75), largest=(.59, .72)))
+        self.assertIn("reach the edit more often than", found_but_flagged)
+        self.assertIn("authentic scans hold crops", found_but_flagged)
+        self.assertIn("hard negatives", found_but_flagged)
+
+    def test_hard_negatives_are_the_top_places_of_unedited_scans(self):
+        from rsvt.experiments import m3d_hard_negative_check as check
+        torch.manual_seed(7)
+        model = CoarseToFineRSVT(**small_config()["model"]).eval()
+        train, _ = trainer.build_datasets(self.store, small_config())
+        unedited = [v for v in train.rows if v["kind"] == "authentic"]
+        negatives, stats = check.mine(model, self.store, unedited, crop_mm=16., per_scan=2, batch=4)
+        self.assertEqual(len(negatives), 2 * len(unedited))
+        self.assertEqual(stats["negatives"], len(negatives))
+        for item in negatives:
+            volume = next(v for v in unedited if v["series_key"] == item["series_key"])
+            image, valid, edit = self.store.crop(volume, np.asarray(item["center"]), tuple(item["shape"]))
+            self.assertFalse(edit.any())
+            with torch.inference_mode():
+                logit = model.encode_crops(torch.from_numpy(image)[None, None], torch.from_numpy(valid)[None, None])
+            self.assertAlmostEqual(float(logit["tamper_logits"][0]), item["logit"], places=4)
+        manipulated = next(v for v in train.rows if v["kind"] == "manipulated")
+        with self.assertRaisesRegex(ValueError, "unedited scans only"):
+            check.mine(model, self.store, [manipulated], crop_mm=16., per_scan=2)
+        key = unedited[0]["series_key"]
+        site = self.store.sites[key][0]
+        center = np.asarray(site["center_zyx"])
+        starts = np.array([np.maximum(center.astype(int) - 2, 0), [0, 40, 40], [4, 0, 0]])
+        facts = check.crop_facts(self.store, key, starts, (16, 32, 32), [0, 1, 2])
+        label = {"TM": "real_nodule_site", "TB": "healthy_site"}[site["site_label"]]
+        self.assertTrue(facts[label][0])
+        self.assertTrue(facts["partly_outside_scan"][1])  # reaches y, x = 72 in a 64-voxel scan
+        self.assertTrue(facts["end_slices"][1] and facts["end_slices"][2])  # z 0..16 and 4..20 touch the ends of 20 slices
+        self.assertFalse(facts["partly_outside_scan"][2])
+        self.assertFalse(facts["real_nodule_site"][1] or facts["healthy_site"][1])
+
+    def test_hard_negative_training_moves_only_the_crop_network(self):
+        from rsvt.experiments import m3d_hard_negative_check as check
+        from rsvt.experiments.m3d_crop_check import select_pairs
+        from rsvt.experiments.m3d_pretrain_check import site_pairs
+        torch.manual_seed(7)
+        model = CoarseToFineRSVT(**small_config()["model"])
+        train, _ = trainer.build_datasets(self.store, small_config())
+        unedited = [v for v in train.rows if v["kind"] == "authentic"]
+        negatives, _ = check.mine(model, self.store, unedited, crop_mm=16., per_scan=2, batch=4)
+        positives = site_pairs(self.store, select_pairs(self.store, "train", list(GENS), 0, 13), 16.)
+        start = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        curve = check.finetune(model.fine, positives, negatives, self.store, {v["series_key"]: v for v in unedited},
+                               steps=3, batch_pairs=2, batch_negatives=3, lr=1e-3, seed=13, device="cpu")
+        self.assertEqual(curve[-1]["step"], 3)
+        self.assertTrue(all(curve[-1][k] > 0 for k in ("edited", "unedited", "hard")))
+        changed = {k for k, v in model.state_dict().items() if not torch.equal(v, start[k])}
+        self.assertTrue(changed)
+        self.assertTrue(all(k.startswith("fine.") for k in changed))
+        self.assertFalse(model.fine.training)
+
+    def test_hard_negative_check_scans_before_and_after_and_saves_the_weights(self):
+        from rsvt.experiments import m3d_hard_negative_check as check
+        from rsvt.experiments import m3d_scan_check as scan
+        from rsvt.experiments.m3d_pretrain_check import WEIGHTS_FORMAT
+        from rsvt.training.checkpoint import load_checkpoint
+        out = Path(self.tmp.name) / "negatives_out"
+        events = []
+        store = M3DStore(self.fx.store, Path(self.tmp.name) / "cache_negatives")
+        result = check.hard_negative_check(store, scan.find_trained_run(self.parent), out, device="cpu", rounds=2, steps=2,
+                                           batch_pairs=2, batch_negatives=2, per_scan=2, per_operation_train=0,
+                                           per_operation_validation=0, batch=4, resamples=10, progress=events.append)
+        self.assertEqual(result["test_volumes_opened"], 0)
+        self.assertEqual([r["round"] for r in result["rounds"]], [1, 2])
+        self.assertEqual(result["rounds"][1]["negatives_total"], 2 * result["rounds"][0]["negatives_total"])
+        for state in ("before", "after"):
+            for op in ("removal", "insertion"):
+                self.assertIsNotNone(result[state]["detection"]["largest_crop"][op]["auroc"])
+                self.assertIn(op, result[state]["fixed_pairs"])
+            self.assertEqual(set(result[state]["false_alarms"]), set(check.FACTS))
+        saved = json.loads((out / check.RESULT).read_text(encoding="utf-8"))
+        self.assertEqual(saved["interpretation"], result["interpretation"])
+        rows = json.loads((out / check.VOLUMES).read_text(encoding="utf-8"))["records"]
+        self.assertEqual({r["volume_id"] for r in rows}, {v["volume_id"] for v in self.validation.rows})
+        state = load_checkpoint(out / check.WEIGHTS, result["weights"]["contract_sha256"], expected_format=WEIGHTS_FORMAT)
+        self.assertEqual(hashlib.sha256((out / check.WEIGHTS).read_bytes()).hexdigest(), result["weights"]["sha256"])
+        model, _, _ = scan.load_trained(self.parent / self.RUN, self.store, "cpu")
+        self.assertTrue(any(not torch.equal(v, model.fine.state_dict()[k]) for k, v in state["fine"].items()))
+        self.assertTrue({"mining", "hard_negative_training", "validation_scan"} <= {e.get("stage") for e in events})
+
+    def test_hard_negative_conclusions(self):
+        from rsvt.experiments.m3d_hard_negative_check import interpret
+
+        def state(largest, pairs=(.95, .9)):
+            entry = lambda a: {"removal": {"auroc": a[0]}, "insertion": {"auroc": a[1]},
+                               "selection_auroc": None if None in a else sum(a) / 2}
+            return {"detection": {"largest_crop": entry(largest)},
+                    "fixed_pairs": {op: {"paired_accuracy": p} for op, p in zip(("removal", "insertion"), pairs)}}
+        before = state((.59, .72))
+        self.assertIn("Proceed with run 4", interpret(before, state((.84, .86))))
+        self.assertIn("help", interpret(before, state((.66, .77))))
+        self.assertIn("did not help", interpret(before, state((.6, .72))))
+        self.assertIn("cost the crop network its edits", interpret(before, state((.9, .9), pairs=(.7, .88))))
+        self.assertIn("Too few", interpret(before, state((None, .7))))
 
     def test_localize_fetches_in_parallel_and_still_checks_every_box(self):
         store = M3DStore(self.fx.store, Path(self.tmp.name) / "cache_parallel")
@@ -1643,6 +1743,18 @@ class ScanCheck(unittest.TestCase):
                       (session.root / "run_overview.md").read_text(encoding="utf-8"))
         training = M3DNotebookSession(root / "project", REPO, **common)
         self.assertIsNone(training.run_scan_check())  # RUN = "train": skipped
+        self.assertIsNone(training.run_hard_negative_check())
+        negatives = M3DNotebookSession(root / "project", REPO, run="hard_negative_check", **common)
+        with mock.patch.object(torch.cuda, "is_available", return_value=False):
+            self.assertIsNone(negatives.run_check())  # waits for a GPU
+        result = negatives.run_check(device="cpu", rounds=1, steps=2, batch_pairs=2, batch_negatives=2, per_scan=2,
+                                     per_operation_train=0, per_operation_validation=0, batch=4, resamples=10)
+        records = negatives.verify_saved()
+        for name in ("hard_negative_check/hard_negative_check.json", "hard_negative_check/crop_network.pt",
+                     "hard_negative_check/crop_network.pt.json", "figures/hard_negative_check.png"):
+            self.assertIn(name, records)
+        self.assertIn(f"Hard-negative check of run {self.RUN} (epoch 2): " + result["interpretation"],
+                      (negatives.root / "run_overview.md").read_text(encoding="utf-8"))
 
 
 class BoxRuleAndLabelTail(unittest.TestCase):

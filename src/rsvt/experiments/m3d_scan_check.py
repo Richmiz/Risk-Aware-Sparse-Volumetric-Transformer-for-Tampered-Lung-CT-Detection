@@ -25,6 +25,11 @@ voxels; every other score is reused. Candidate crops come from each scan's own c
 
 Train/validation only; no test volume is opened. Exploratory: the rules in `interpret` describe the result; they
 are not pre-registered endpoints.
+
+Result (30 Nov 2026, run 3's epoch 12): the top 16 places reached the edit in 87% of removal and 75% of insertion
+scans (router 55% and 35%), but every authentic scan held crops scored about as high, so the largest crop score gave
+AUROC 0.59 and 0.72 and the model reading the top 16 places 0.56 and 0.67. `interpret` now sends a result like that
+to hard negatives (`m3d_hard_negative_check`) rather than to retraining the scan classifier.
 """
 
 from __future__ import annotations
@@ -253,7 +258,7 @@ def scan_series(model, store, key, volumes, *, crop_mm, stride_fraction=.5, batc
         hold = touch & (inside >= threshold)
         values = v_logits[candidates].numpy()
         order = candidates[np.argsort(-values, kind="stable")]
-        places = distinct_places(order, starts, shape, max(max(ks), max(fuse_ks)))
+        places = distinct_places(order, starts, shape, max((*ks, *fuse_ks)))
         ranks = np.flatnonzero(hold[order])
         record = {"volume_id": volume["volume_id"], "kind": volume["kind"], "generator": volume["generator"],
                   "operation": volume["operation"], "patient_id": volume["patient_id"], "crop_shape_zyx": list(shape),
@@ -313,19 +318,19 @@ def auroc_interval(positive, negative, resamples=2000, seed=13):
 
 def score_of(record, name):
     if name == "router":
-        return record["router"]["tamper_probability"]
+        return (record.get("router") or {}).get("tamper_probability")
     if name == "with_edit_crop":
-        return record["router"].get("tamper_probability_with_site")
+        return (record.get("router") or {}).get("tamper_probability_with_site")
     if name == "largest_crop":
         return record["largest_crop_logit"]
     fused = record["crop_chosen"].get(name.rsplit("_", 1)[1])
     return fused["tamper_probability"] if fused else None
 
 
-def detection(records, resamples=2000, seed=13):
+def detection(records, resamples=2000, seed=13, names=tuple(SCORES)):
     """AUROC against authentic scans (removal, insertion, all) with patient-level intervals, for each way of scoring."""
     out = {}
-    for name in SCORES:
+    for name in names:
         negative = [(r["patient_id"], score_of(r, name)) for r in records if r["kind"] == "authentic"]
         negative = [item for item in negative if item[1] is not None]
         entry = {}
@@ -356,8 +361,10 @@ def finding(records, ks=KS):
             out[op] = None
             continue
         ranks = [r["first_edit_rank"] for r in members if r["first_edit_rank"] is not None]
+        routed = all(r.get("router") for r in members)
         out[op] = {"scans": len(members),
-                   "router_recall": _share(bool(r["router"]["router_hit"]) for r in members),
+                   "router_recall": _share(bool(r["router"]["router_hit"]) for r in members) if routed else None,
+                   "edit_is_top_crop": _share(r["first_edit_rank"] == 1 for r in members),
                    "places_touch": {str(k): _share(r["places"][str(k)]["touch"] for r in members) for k in ks},
                    "places_hold": {str(k): _share(r["places"][str(k)]["hold"] for r in members) for k in ks},
                    "top_crops_hold": {str(k): _share(r["top_crops_hold"][str(k)] for r in members) for k in ks},
@@ -423,14 +430,21 @@ def interpret(found, detected):
                 f"retraining; its top 16 places reach the edit more often than the router's crops ({recall}). Make "
                 "crop-network selection the model's crop selection and retrain the scan classifier on it (run 4).")
     better = all(found[op]["places_touch"]["16"] >= found[op]["router_recall"] + .15 for op in OPERATIONS)
+    largest = detected["largest_crop"]
+    # 30 Nov 2026: reaching the edit is not enough when authentic scans hold crops that score as high. The largest
+    # crop score needs no fusion, so a retrained scan classifier cannot be expected to get far beyond it.
+    if largest["selection_auroc"] is not None and largest["selection_auroc"] < .75:
+        reach = "reach the edit more often than" if better else "reach the edit no more often than"
+        return (f"The crop network's top 16 places {reach} the router's crops ({recall}), but authentic scans hold crops "
+                f"it scores as high: the largest crop score separates edited from authentic scans with AUROC "
+                f"{largest['removal']['auroc']:.2f} (removal) and {largest['insertion']['auroc']:.2f} (insertion). Train "
+                "the crop network with hard negatives from training scans before using it to choose crops.")
     if better:
         return (f"The crop network's top 16 places reach the edit more often than the router's crops ({recall}), but the "
                 f"scan classifier, trained on router crops, gains only {gain:+.2f} AUROC ({pairs}). Retrain the "
                 "scan classifier on crop-chosen crops (run 4) before judging the selection.")
-    largest = detected["largest_crop"]["selection_auroc"]
-    return (f"The crop network's top 16 places reach the edit no more often than the router's crops ({recall}); over a "
-            f"whole scan its highest scores fall mostly on unedited tissue (largest-crop AUROC {largest:.2f}). Train it "
-            "with hard negatives from these scans before using it to choose crops.")
+    return (f"The crop network's top 16 places reach the edit no more often than the router's crops ({recall}). Train it "
+            "with hard negatives from training scans before using it to choose crops.")
 
 
 # --------------------------------------------------------------------------- run
