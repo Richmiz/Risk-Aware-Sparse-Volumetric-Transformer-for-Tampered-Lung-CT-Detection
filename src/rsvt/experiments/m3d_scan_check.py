@@ -282,7 +282,8 @@ def scan_series(model, store, key, volumes, *, crop_mm, stride_fraction=.5, batc
                                              "removal_probability": float(torch.sigmoid(fused["removal_logit"]))}
         if keep_scores:
             record["_scores"] = {"logits": v_logits.clone(), "candidates": candidates, "starts": starts,
-                                 "centers": centers, "shape": shape, "places": places}
+                                 "centers": centers, "shape": shape, "places": places,
+                                 "place_tokens": v_tokens[places].clone(), "place_positions": positions[places].clone()}
         records.append(record)
     return records, cost
 

@@ -209,6 +209,20 @@ reading the top 16 places 0.56 and 0.67. The whole-scan scan cost 7.7 TMAC per s
 | What decides run 4 | Changed (exploratory) | Largest crop score AUROC ≥ 0.80 for both operations with the fixed validation pairs within 10 points of their start: run 4 trains the scan classifier on the crop network's top places from these weights. A rise of ≥ 0.05: more rounds first. Fixed pairs down by more than 10 points: lower the negative weight |
 | Compute claim | Open | Unchanged; a cheaper first pass is needed if whole-scan crop scoring stays |
 
+## Amendment 30 November 2026 (night) — hard-negative result and run 4
+
+The hard-negative check (`c2f_20261130T104011_300487Z`, commit `26eed71`) raised the largest crop score's validation
+AUROC from 0.59 to 0.74 (0.67–0.81) for removal and left insertion at 0.73 (0.69–0.77); run 3's scan classifier, not
+retrained, reading the new top 16 places scored 0.73 and 0.74 (run 3 as it ran: 0.66 and 0.55). The fixed validation
+pairs held (removal 98%, insertion 99%). Pix2pix stayed weak (0.61 / 0.56; insertion fell from 0.64).
+
+| Decision | Status | Rule |
+|---|---|---|
+| Hard-negative rule ("more rounds") | Overridden (user decision) | Run 4 first: more of the same negatives would likely push pix2pix further down, and the model on the new places already beat run 3 for both operations |
+| Next GPU run | Changed | Run 4, `RUN = "place_training"` (notebook default): the hard-negative crop network (`CROP_WEIGHTS = "auto"`, checked against its receipt and contract) frozen in run 3's model; top 16 distinct places of every training and validation scan cached once (reused only when weights, dataset, volumes and settings match and the file matches its receipt); coarse branch, transformer and heads trained from run 3's weights with run 3's objective, schedule, batches, early stopping and checkpoint rule; crop, mask and router terms off; no flips |
+| What run 4 decides | Added (exploratory) | Both operations at AUROC ≥ 0.80: dense baselines on the same patients next, test set still closed. A generator below 0.65: the crop network for that generator next |
+| Validation reuse | Noted | The validation scans have now guided several choices (checkpoint, checks, run 4's design); claims need the untouched test set |
+
 Kelanjutan QA 13 November: run `qa_20261113T005049_219029Z` telah direview dari
 Drive. Semua 103 file metadata cocok checksum; 300 hash header sampel cocok F01;
 123 preview tercatat (110 train/13 validation), 25 titik test dikecualikan.

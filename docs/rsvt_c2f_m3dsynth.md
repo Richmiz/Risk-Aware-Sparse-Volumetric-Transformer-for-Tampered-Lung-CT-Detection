@@ -525,15 +525,79 @@ network's top places, starting from these weights; it rises by 0.05 or more → 
 rounds and a look at the remaining false alarms; otherwise → look at what the false
 alarms are before more training.
 
+### Result (30 November 2026)
+
+L4 GPU, commit `26eed71`, run `c2f_20261130T104011_300487Z`, 32 minutes. 768 edited
+site crops from 169 training patients, 3,200 hard negatives per round from 200
+unedited training scans, two rounds of 1,500 steps. The "before" scan reproduced the
+scan check exactly.
+
+| Measure (validation; 95% intervals resample patients) | Removal | Insertion |
+|---|---|---|
+| Largest crop score, AUROC, before → after | 0.59 → 0.74 (0.67–0.81) | 0.72 → 0.73 (0.69–0.77) |
+| Run 3's scan classifier reading the top 16 places (not retrained) | 0.56 → 0.73 (0.65–0.80) | 0.67 → 0.74 (0.70–0.79) |
+| Top 16 places hold the edit | 80% → 94% | 67% → 82% |
+| The edit is the single highest-scoring crop | 34% → 57% | 36% → 50% |
+| Median rank of the first crop holding the edit | 6 → 1 | 6 → 1.5 |
+| Fixed validation pairs ordered correctly | 100% → 98% | 92% → 99% |
+
+* The negatives did not cost the edits: the fixed pairs held or improved for every
+  generator but diffusion removal (100% → 94%). The median top-crop logit of an
+  authentic scan fell from 3.8 to 2.1 (probability about 0.89).
+* Largest crop score AUROC after, by generator (removal / insertion): cycle 0.76 / 0.78
+  (from 0.58 / 0.68), diffusion 0.80 / 0.82 (0.65 / 0.84), pix2pix 0.61 / 0.56 (0.53 /
+  0.64). Pix2pix insertion got worse: the negatives pushed subtle pix2pix edits down
+  with the normal tissue they resemble. On scans where the edit is the top crop the
+  AUROC is 0.84 (removal) and 0.86 (insertion).
+* Where authentic false alarms sit: almost never partly outside the scan (0.4% of top
+  places against 15% of all crops) and less often on the end slices than chance (8%
+  against 14%). After training they sit more often than chance on listed real-nodule
+  sites (1.5% against 0.3%) and healthy insertion sites (4.4% against 1.2%), but about
+  94% sit on neither, so what they are is not known.
+* The rule chose "more rounds". Run 4 was chosen instead (30 Nov), because more of the
+  same negatives would likely push pix2pix further down and because the model reading
+  the new top places already beat run 3 as it ran (0.66 / 0.55) for both operations.
+
+## Run 4: training on the crop network's places
+
+`src/rsvt/experiments/m3d_place_training.py` (`RUN = "place_training"`, the notebook
+default from the night of 30 Nov):
+
+- The crop network of the newest hard-negative check of the trained run
+  (`CROP_WEIGHTS = "auto"`) replaces the run's crop network, after its checksum,
+  receipt and contract are checked, and is frozen.
+- Every training and validation scan is scanned once as in the scan check; the top 16
+  distinct places of each scan, with their crop-network tokens, scores and positions,
+  are cached and saved (`places_cache.pt`). A later run with the same weights, dataset,
+  volumes and settings reuses a saved cache after checking it; an altered cache is
+  rebuilt.
+- The coarse branch, the transformer and the heads train on the cached places from run
+  3's weights, with its objective (class-balanced volume loss, removal loss, tail risk
+  and generator variance from epoch 4), schedule, logical batches, early stopping and
+  checkpoint rule. The crop, mask and router terms are off: the crop network is frozen
+  and the router no longer chooses crops. No flips, because the places come from
+  unflipped scans. Because the crops are not encoded again, an epoch costs a coarse
+  view and the transformer per scan.
+- The validation scans are scored before training (this reproduces the hard-negative
+  check's "top 16 places" row) and after every epoch. The selected epoch is reported
+  with patient-level intervals, per generator and at 10% authentic FPR, next to the
+  start and to run 3 as it ran.
+
+Conclusion rules (exploratory): both operations at AUROC 0.80 or more → train the dense
+baselines on the same patients and compare accuracy and compute before the test set is
+opened; otherwise, a generator below 0.65 → the crop network for that generator is the
+next step, not the fusion.
+
 ## Running it
 
 Open `notebooks/01_RSVT_TRAINING.ipynb` in Colab from GitHub and use Run all. On a
-GPU, `RUN` chooses what the run does: `"hard_negative_check"` (the default since the
-evening of 30 Nov) and `"scan_check"` run those checks in section 12 on the model
-`SCAN_MODEL` names; `"train"` trains in section 13, its crop network starting from the
-latest passed pretraining check (`FINE_INIT = "auto"`; `""` starts from random
-weights); `"pretrain_check"` and `"crop_check"` run the earlier checks in section 12.
-Only `"train"` trains the full model.
+GPU, `RUN` chooses what the run does: `"place_training"` (run 4, the default since the
+night of 30 Nov) trains the rest of the model on the cached places of the crop network
+that `CROP_WEIGHTS` names, in section 12; `"hard_negative_check"` and `"scan_check"`
+run those checks in section 12 on the model `SCAN_MODEL` names; `"train"` trains the
+full model in section 13, its crop network starting from the latest passed pretraining
+check (`FINE_INIT = "auto"`; `""` starts from random weights); `"pretrain_check"` and
+`"crop_check"` run the earlier checks in section 12.
 With `RUN = "train"`, section 3 continues the latest unfinished training
 run when there is one (`RESUME_SESSION = "auto"`), checking out the commit that
 run started with; otherwise it clones the public repository at `CODE_REF`. Section

@@ -1466,6 +1466,12 @@ class ScanCheck(unittest.TestCase):
         _, rows = trainer.evaluate(model, validation, "cpu", config)
         store_mod.write_json(training / "best_validation_predictions.json", rows)
         cls.validation = validation
+        # A hard-negative check of that run, whose crop network run 4 uses.
+        from rsvt.experiments import m3d_hard_negative_check as negatives
+        cls.negatives = cls.parent / "c2f_20261130T100000_000000Z" / "hard_negative_check"
+        negatives.hard_negative_check(cls.store, scan.find_trained_run(cls.parent), cls.negatives, device="cpu", rounds=1,
+                                      steps=2, batch_pairs=2, batch_negatives=2, per_scan=2, per_operation_train=0,
+                                      per_operation_validation=0, batch=4, resamples=10)
 
     @classmethod
     def tearDownClass(cls):
@@ -1688,6 +1694,94 @@ class ScanCheck(unittest.TestCase):
         self.assertTrue(any(not torch.equal(v, model.fine.state_dict()[k]) for k, v in state["fine"].items()))
         self.assertTrue({"mining", "hard_negative_training", "validation_scan"} <= {e.get("stage") for e in events})
 
+    def test_run4_finds_the_crop_weights_of_its_own_run_and_checks_them(self):
+        import shutil
+        from rsvt.experiments import m3d_place_training as places
+        runs = Path(self.tmp.name) / "find_project"  # only this check, whatever other tests add to the shared project
+        shutil.copytree(self.negatives, runs / "c2f_20261130T100000_000000Z/hard_negative_check")
+        crop = places.find_crop_weights(runs, "auto", base_run=self.RUN)
+        self.assertEqual((crop["run"], crop["base_run"]), ("c2f_20261130T100000_000000Z", self.RUN))
+        self.assertEqual(places.find_crop_weights(self.parent, str(self.negatives.parent), self.RUN)["sha256"], crop["sha256"])
+        with self.assertRaisesRegex(ValueError, "not of c2f_other"):
+            places.find_crop_weights(self.parent, str(self.negatives.parent), "c2f_other")
+        with self.assertRaisesRegex(ValueError, "No hard-negative check of run c2f_other"):
+            places.find_crop_weights(runs, "auto", "c2f_other")
+        altered = Path(self.tmp.name) / "altered_project/c2f_20261130T100000_000000Z/hard_negative_check"
+        shutil.copytree(self.negatives, altered)
+        (altered / "crop_network.pt").write_bytes(b"changed")
+        with self.assertRaisesRegex(OSError, "differ from their receipt"):
+            places.find_crop_weights(altered.parent.parent, "auto", self.RUN)
+
+    def test_run4_trains_the_rest_of_the_model_and_leaves_the_crop_network_frozen(self):
+        from rsvt.experiments import m3d_place_training as places
+        from rsvt.experiments import m3d_scan_check as scan
+        from rsvt.training.optimization import build_optimizer
+        trained = scan.find_trained_run(self.parent)
+        crop = places.find_crop_weights(self.parent, str(self.negatives.parent), self.RUN)
+        model, config, _ = places.load_model(trained, crop, self.store, "cpu")
+        train, _ = trainer.build_datasets(self.store, config)
+        cache = places.build_cache(model, self.store, train.rows, crop_mm=16., batch=4)
+        for entry in cache.values():
+            self.assertFalse(entry["tokens"].is_inference())
+            self.assertEqual(entry["tokens"].shape[0], entry["logits"].shape[0])
+        start = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        optimizer = build_optimizer(model, config["training"])
+        steps = places.train_epoch(model, self.store, train, cache, config, optimizer, trainer.class_weights(config), "cpu",
+                                   0, risk_active=True)
+        self.assertTrue(steps and all(math.isfinite(s["objective"]) for s in steps))
+        changed = {k for k, v in model.state_dict().items() if not torch.equal(v, start[k])}
+        self.assertTrue(any(k.startswith(("transformer.", "coarse.", "tamper.")) for k in changed))
+        self.assertFalse(any(k.startswith("fine.") for k in changed))
+
+    def test_run4_caches_places_reuses_them_and_reports_against_its_start(self):
+        from rsvt.experiments import m3d_place_training as places
+        from rsvt.experiments import m3d_scan_check as scan
+        trained = scan.find_trained_run(self.parent)
+        crop = places.find_crop_weights(self.parent, str(self.negatives.parent), self.RUN)
+        events = []
+        runs = Path(self.tmp.name) / "run4_project"  # caches are looked up here only
+        first = runs / "c2f_20261130T110000_000000Z" / "place_training"
+        store = M3DStore(self.fx.store, Path(self.tmp.name) / "cache_run4")
+        result = places.place_training(store, trained, crop, first, device="cpu", batch=4, resamples=10,
+                                       runs_parent=runs, progress=events.append)
+        self.assertIsNone(result["cache"]["reused_from"])
+        self.assertEqual(result["test_volumes_opened"], 0)
+        self.assertEqual(len(result["history"]), 2)
+        train, validation = trainer.build_datasets(store, small_config())
+        self.assertEqual(result["cache"]["volumes"], len(train.rows) + len(validation.rows))
+        # Before training, the model reading the cached places is the hard-negative check's "top 16 places" row.
+        for op in ("removal", "insertion"):
+            self.assertAlmostEqual(result["start"]["metrics"][op + "_auroc"], crop["top16_after"][op], places=6)
+        self.assertEqual(result["run_as_ran"]["removal_auroc"], trainer.volume_metrics(json.loads(
+            (self.parent / self.RUN / "training/best_validation_predictions.json").read_text(encoding="utf-8")),
+            [.5])["removal_auroc"])
+        self.assertTrue({"place_cache", "start"} <= {e.get("stage") for e in events})
+        self.assertEqual(sum(e.get("event") == "epoch" for e in events), 2)
+        self.assertEqual(json.loads((first / places.RESULT).read_text(encoding="utf-8"))["interpretation"],
+                         result["interpretation"])
+        # A second run with the same weights and settings reuses the saved cache after checking it.
+        second = places.place_training(store, trained, crop, runs / "c2f_20261130T120000_000000Z/place_training",
+                                       device="cpu", batch=4, resamples=10, runs_parent=runs)
+        self.assertEqual(second["cache"]["reused_from"], str(first / places.CACHE))
+        self.assertEqual(second["start"]["metrics"]["removal_auroc"], result["start"]["metrics"]["removal_auroc"])
+        other = places.place_training(store, trained, crop, Path(self.tmp.name) / "run4_other", device="cpu", batch=4,
+                                      resamples=10, runs_parent=runs, places=2)
+        self.assertIsNone(other["cache"]["reused_from"])  # other settings: a new cache
+        (first / places.CACHE).write_bytes(b"altered")  # an altered cache is never trusted
+        third = places.place_training(store, trained, crop, Path(self.tmp.name) / "run4_third", device="cpu", batch=4,
+                                      resamples=10, runs_parent=runs)
+        self.assertEqual(third["cache"]["reused_from"], str(runs / "c2f_20261130T120000_000000Z/place_training" / places.CACHE))
+
+    def test_run4_conclusions(self):
+        from rsvt.experiments.m3d_place_training import interpret
+        metrics = lambda rem, ins, worst=("pix2pix", .7): {"removal_auroc": rem, "insertion_auroc": ins,
+                                                           "per_generator_auroc": {"cycle": .8, worst[0]: worst[1]}}
+        start, ran = metrics(.73, .74), metrics(.66, .55)
+        self.assertIn("dense baselines", interpret(start, metrics(.85, .82), ran, 9))
+        self.assertIn("pix2pix is the weakest", interpret(start, metrics(.78, .74, ("pix2pix", .6)), ran, 9))
+        self.assertIn("spread across generators", interpret(start, metrics(.78, .74), ran, 9))
+        self.assertIn("No risk-stage epoch", interpret(start, metrics(.5, .5), ran, None))
+
     def test_hard_negative_conclusions(self):
         from rsvt.experiments.m3d_hard_negative_check import interpret
 
@@ -1755,6 +1849,17 @@ class ScanCheck(unittest.TestCase):
             self.assertIn(name, records)
         self.assertIn(f"Hard-negative check of run {self.RUN} (epoch 2): " + result["interpretation"],
                       (negatives.root / "run_overview.md").read_text(encoding="utf-8"))
+        run4 = M3DNotebookSession(root / "project", REPO, run="place_training", **common)
+        self.assertIsNone(training.run_place_training())  # RUN = "train": skipped
+        with mock.patch.object(torch.cuda, "is_available", return_value=False):
+            self.assertIsNone(run4.run_check())  # waits for a GPU
+        result = run4.run_check(device="cpu", batch=4, resamples=10)
+        self.assertEqual(result["crop_weights"]["base_run"], self.RUN)
+        records = run4.verify_saved()
+        for name in ("place_training/place_training.json", "place_training/history.json", "place_training/places_cache.pt",
+                     "place_training/places_cache.pt.json", "figures/place_training.png"):
+            self.assertIn(name, records)
+        self.assertIn("Run 4 (run " + self.RUN, (run4.root / "run_overview.md").read_text(encoding="utf-8"))
 
 
 class BoxRuleAndLabelTail(unittest.TestCase):

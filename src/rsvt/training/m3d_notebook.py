@@ -34,7 +34,7 @@ RUNS_RELATIVE = "outputs/rsvt_training"
 METADATA_RELATIVE = "data/raw/m3dsynth/metadata"
 UID_MAP_RELATIVE = "reports/supplementary/data_label_audit_20261111/metadata_review_v2/m3dsynth_source_groups.csv"
 # What a GPU runtime does: train the model, or run one of the checks (no training).
-RUNS = ("train", "crop_check", "pretrain_check", "scan_check", "hard_negative_check")
+RUNS = ("train", "crop_check", "pretrain_check", "scan_check", "hard_negative_check", "place_training")
 
 
 class M3DNotebookSession:
@@ -42,13 +42,14 @@ class M3DNotebookSession:
                  patients_train=200, patients_validation=100, generators=("cycle", "pix2pix", "diffusion"),
                  resume_session="", configuration=None, store_root=None, cache_root=None, work_root=None,
                  lidc_root=None, metadata_dir=None, enforce_drive=True, display_enabled=True, code_commit=None, run="train",
-                 recheck_dataset=True, fine_init="", scan_model="auto"):
+                 recheck_dataset=True, fine_init="", scan_model="auto", crop_weights="auto"):
         if run not in RUNS:
             raise ValueError("RUN must be one of: " + ", ".join(f'"{r}"' for r in RUNS))
         self.run = run
-        # RUN = "scan_check" / "hard_negative_check": the training run whose selected model is used
-        # ("auto" = the newest that saved one).
-        self.scan_model = scan_model
+        # RUN = "scan_check" / "hard_negative_check" / "place_training": the training run whose selected model is
+        # used ("auto" = the newest that saved one). "place_training" also takes the crop network of a hard-negative
+        # check of that run ("auto" = the newest).
+        self.scan_model, self.crop_weights = scan_model, crop_weights
         # False: skip the full read-back of a saved store that an earlier run already read back in full.
         self.recheck_dataset = recheck_dataset
         self.project, self.code_root = Path(project).resolve(), Path(code_root).resolve()
@@ -634,6 +635,8 @@ class M3DNotebookSession:
             return self.run_scan_check(**settings)
         if self.run == "hard_negative_check":
             return self.run_hard_negative_check(**settings)
+        if self.run == "place_training":
+            return self.run_place_training(**settings)
         self._html('<p>No check in this run (RUN = "train"); training follows in the next section.</p>')
         return None
 
@@ -1011,6 +1014,117 @@ class M3DNotebookSession:
         plt.close(figure)
         return rows
 
+    def _place_table(self, rows):
+        number = lambda v, p=False: "—" if v is None else (f"{100 * v:.1f}%" if p else f"{v:.3f}")
+        return table_html(["Epoch", "Stage", "LR", "Train objective", "Selection AUROC", "Removal AUROC", "Insertion AUROC",
+                           "Worst-generator AUROC", "Recall @10% FPR (removal / insertion)"],
+                          [[r["epoch"], r["stage"], f"{r['learning_rate']:.2g}", number(r["training_objective"]),
+                            number(r["validation_selection_auroc"]), number(r["validation_removal_auroc"]),
+                            number(r["validation_insertion_auroc"]), number(r["validation_worst_generator_auroc"]),
+                            f"{number(r['validation_removal_recall_fpr10'], True)} / "
+                            f"{number(r['validation_insertion_recall_fpr10'], True)}"] for r in rows])
+
+    def run_place_training(self, *, device=None, **settings):
+        """With RUN = "place_training" (run 4): train the scan classifier on the crop network's cached top places."""
+        if self.run != "place_training":
+            self._html(f'<p>Run 4 skipped (RUN = "{self.run}").</p>')
+            return None
+        device = device or ("cuda" if torch.cuda.is_available() else None)
+        if device is None:
+            self._html("<p><b>No GPU in this runtime, so run 4 waits.</b> Switch to a GPU runtime "
+                       "(Runtime → Change runtime type → L4) and Run all.</p>")
+            return None
+        from rsvt.experiments import m3d_place_training as places
+        from rsvt.experiments import m3d_scan_check as scan
+        parent = self.project / RUNS_RELATIVE
+        trained = scan.find_trained_run(parent, self.scan_model)
+        crop = places.find_crop_weights(parent, self.crop_weights, base_run=trained["run"])
+        rows, printer = [], self._progress_printer("[run 4]")
+        if self.display_enabled:
+            from IPython.display import HTML, display
+            self._handles = {"status": display(HTML(f"<p>Run {escape(trained['run'])} with the crop network of "
+                                                    f"{escape(crop['run'])}…</p>"), display_id=True),
+                             "table": display(HTML("<p>Epoch results appear here.</p>"), display_id=True)}
+
+        def progress(event):
+            if event.get("event") == "epoch":
+                rows.append(event)
+                if self.display_enabled:
+                    from IPython.display import HTML
+                    self._handles["table"].update(HTML(self._place_table(rows)))
+            elif event.get("event") == "logical_batch":
+                if self.display_enabled:
+                    from IPython.display import HTML
+                    self._handles["status"].update(HTML(f"<p><b>Epoch {event['epoch']} — batch {event['batch']}/"
+                                                        f"{event['batches']}</b></p>"))
+            else:
+                printer(event)
+        folder = self.root / "place_training"
+        result = places.place_training(self._store(), trained, crop, folder, device=device, runs_parent=parent,
+                                       progress=progress, **settings)
+        for name in (places.RESULT, places.HISTORY, places.CACHE, places.CACHE + ".json"):
+            self.artifacts["place_training/" + name] = {"sha256": sha256_path(folder / name)}
+        self.show_place_training(result)
+        return result
+
+    def show_place_training(self, result):
+        import matplotlib.pyplot as plt
+        number = lambda v: "—" if v is None else f"{v:.2f}"
+        percent = lambda v: "—" if v is None else f"{100 * v:.0f}%"
+        operations = ("removal", "insertion")
+        start, selected = result["start"], result["selected"]
+        m = selected["metrics"]
+
+        def auroc(state):
+            return " / ".join(number(state["intervals"][op]["auroc"]) + (
+                f" [{state['intervals'][op]['ci95'][0]:.2f}–{state['intervals'][op]['ci95'][1]:.2f}]"
+                if state["intervals"][op]["ci95"] else "") for op in operations)
+        point = m["operating_points"].get("fpr_0.1", {})
+        rows = [("Model", f"run {result['model']['run']} (epoch {result['model']['epoch']}) with the crop network of "
+                          f"{result['crop_weights']['run']}, frozen"),
+                ("Places per scan / scans cached", f"{result['settings']['places']} / {result['cache']['volumes']}"
+                 + (" (cache reused)" if result["cache"]["reused_from"] else "")),
+                ("Top places reach the edit (validation, removal / insertion)",
+                 " / ".join(percent(result["cache"]["places_reach_edit"][op]) for op in operations)),
+                ("Selected epoch", f"{result['best_epoch'] or 'none beat chance; last epoch shown'} of "
+                                   f"{result['epochs_completed']}" + (" (stopped early)" if result["stopped_early"] else "")),
+                ("AUROC after training (removal / insertion)", auroc(selected)),
+                ("AUROC before training, same places (removal / insertion)", auroc(start)),
+                ("AUROC of the run as it ran, router's crops (removal / insertion)",
+                 f"{number(result['run_as_ran']['removal_auroc'])} / {number(result['run_as_ran']['insertion_auroc'])}"),
+                ("Recall at 10% authentic FPR (removal / insertion)",
+                 f"{percent(point.get('removal_recall'))} / {percent(point.get('insertion_recall'))}"),
+                ("Removal vs insertion accuracy", percent(m.get("removal_vs_insertion_accuracy"))),
+                ("Conclusion", result["interpretation"])]
+        self._html("<h3>Run 4: scan classifier trained on the crop network's top places (validation)</h3>"
+                   + table_html(["Measure", "Value"], rows)
+                   + "<p>Brackets are 95% intervals that resample whole patients; 0.5 = chance. Validation chose the "
+                     "checkpoint, so these scores are optimistic. Test volumes are not opened.</p>")
+        self._html(table_html(["Generator", "AUROC vs authentic, after / before"],
+                              [(g, f"{number(v)} / {number(start['metrics']['per_generator_auroc'].get(g))}")
+                               for g, v in m["per_generator_auroc"].items()]))
+        history = result["history"]
+        figure, axes = plt.subplots(1, 2, figsize=(12, 3.6))
+        epochs = [r["epoch"] for r in history]
+        axes[0].plot(epochs, [r["training_objective"] for r in history], marker="o", label="Train objective")
+        axes[0].set(title="Training objective", xlabel="Epoch")
+        for key, label in (("validation_selection_auroc", "selection (mean)"), ("validation_removal_auroc", "removal"),
+                           ("validation_insertion_auroc", "insertion")):
+            axes[1].plot(epochs, [np.nan if r[key] is None else r[key] for r in history], marker="o", label=label)
+        for op, style in zip(operations, ("--", ":")):
+            axes[1].axhline(start["intervals"][op]["auroc"] or np.nan, linestyle=style, color="grey",
+                            label=f"{op} before training")
+        if result["best_epoch"]:
+            axes[1].axvline(result["best_epoch"], color="black", linewidth=.6)
+        axes[1].set(title="Validation AUROC", xlabel="Epoch", ylim=(.4, 1))
+        for axis in axes:
+            axis.grid(alpha=.2)
+            axis.legend(fontsize=8)
+        figure.tight_layout()
+        self._figure(figure, "place_training.png")
+        plt.close(figure)
+        return rows
+
     def train_when_ready(self, diagnostics=None):
         """Train (or resume) on a GPU unless a data check blocks it; on a CPU runtime explain the next step."""
         if self.run != "train":
@@ -1163,6 +1277,11 @@ class M3DNotebookSession:
         if negatives.exists():
             record = json.loads(negatives.read_text(encoding="utf-8"))
             text += (f"Hard-negative check of run {record['model']['run']} (epoch {record['model']['epoch']}): "
+                     + record["interpretation"] + "\n\n")
+        run4 = self.root / "place_training" / "place_training.json"
+        if run4.exists():
+            record = json.loads(run4.read_text(encoding="utf-8"))
+            text += (f"Run 4 (run {record['model']['run']} with the crop network of {record['crop_weights']['run']}): "
                      + record["interpretation"] + "\n\n")
         text += "Test volumes acquired/opened: 0.\n"
         (self.root / "run_overview.md").write_text(text, encoding="utf-8")

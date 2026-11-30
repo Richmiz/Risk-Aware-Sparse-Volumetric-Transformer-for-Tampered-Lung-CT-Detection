@@ -137,8 +137,10 @@ class NotebookSourceTests(unittest.TestCase):
         names=[name for name,_ in code]
         self.assertEqual(names[names.index('crop_check')+1],'training')  # the check comes before training
         cells=dict(code)
-        # 30 Nov: the crop network found the edits but flagged unedited tissue too, so the default trains it on hard negatives
-        self.assertIn('RUN = "hard_negative_check"',cells['settings'])
+        # 30 Nov (night): run 4 trains the scan classifier on the hard-negative crop network's top places
+        self.assertIn('RUN = "place_training"',cells['settings'])
+        self.assertIn('CROP_WEIGHTS = "auto"',cells['settings'])
+        self.assertIn('crop_weights=CROP_WEIGHTS',cells['session'])
         self.assertIn('SCAN_MODEL = "auto"',cells['settings'])
         self.assertIn('scan_model=SCAN_MODEL',cells['session'])
         self.assertIn('FINE_INIT = "auto"',cells['settings'])  # training still starts from the passed pretraining check
