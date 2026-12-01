@@ -601,7 +601,7 @@ every other file was checked by SHA-256.
 |---|---|---|
 | Run 3 as it ran (router's 16 crops) | 0.66 (0.60–0.72) | 0.55 (0.47–0.62) |
 | Run 4 before training (same places) | 0.73 (0.65–0.80) | 0.74 (0.70–0.79) |
-| Run 4 selected (epoch 30 of 30) | 0.77 (0.70–0.82) | 0.74 (0.70–0.79) |
+| Run 4 selected (epoch 30 of 30) | 0.76 (0.70–0.82) | 0.74 (0.70–0.79) |
 | Recall at 10% authentic FPR, run 3 → run 4 | 27% → 42% | 23% → 46% |
 | AUROC by generator, run 4: cycle / diffusion / pix2pix | 0.76 / 0.83 / 0.68 | 0.80 / 0.83 / 0.58 |
 
@@ -609,11 +609,13 @@ every other file was checked by SHA-256.
   intervals. Removal vs insertion is now told apart in 75% of edited scans (run 3: 53%).
   The top 16 places reach the edit in 99% of removal and 88% of insertion scans.
 * Training changed little: the training volume loss fell from 0.64 to 0.46, while
-  validation rose only from 0.73 to 0.77 (removal) and stayed at 0.74 (insertion), close
+  validation rose only from 0.73 to 0.76 (removal) and stayed at 0.74 (insertion), close
   to the largest crop score alone (0.74 / 0.73). The limit is the crop network's
   evidence, above all for pix2pix insertions (350 of the 1,160 insertion scans).
 * The rule pointed to pix2pix; the dense baselines were run first (user decision, 30
-  Nov), because whether 0.77 / 0.74 is good depends on them.
+  Nov), because whether 0.76 / 0.74 is good depends on them.
+* Correction (1 Dec): this result was first written as 0.77 for removal. Every saved
+  file gives 0.7650, which rounds to 0.76.
 
 ## Dense baselines
 
@@ -640,12 +642,64 @@ baseline with intervals, compute and AUROC by generator; for run 4 the compute i
 scan check's median for scoring the whole scan. The conclusion says, per operation,
 whether run 4 is ahead of, level with (intervals overlap) or behind the best baseline.
 
+Since 1 Dec the table also holds the crop network alone (the largest crop score of the
+hard-negative crop network over the whole scan, no transformer), run 3's intervals and
+compute, and run 4's compute as the scan plus the whole scan classifier (an upper
+bound). Below it, run 4's paired difference against every other row: each bootstrap
+draw resamples whole validation patients once for both models
+(`m3d_scan_check.paired_auroc_difference`). When the paired difference is known it
+decides "ahead / level / behind" (its 95% interval above, around or below zero).
+`BASELINES = []` (the default since 1 Dec) trains nothing and needs no GPU.
+
+### Result (30 November 2026)
+
+L4 GPU, commit `cc8838e`, run `c2f_20261130T154034_907587Z`, 1 h 51 min (training 30,
+32 and 28 minutes). Every file matched the run's receipt (the three `best.pt` files, over
+the connector's 10 MB limit, by size).
+
+| Model (validation; 95% intervals resample patients) | Removal | Insertion | Compute per scan |
+|---|---|---|---|
+| Run 4 (crop network's 16 places, trained) | 0.76 (0.70–0.82) | 0.74 (0.70–0.79) | ≈ 7.8 TMAC (2.9 s on an L4) |
+| Crop network alone (largest crop score) | 0.74 (0.67–0.81) | 0.73 (0.69–0.77) | 7.7 TMAC |
+| Run 3 as it ran (router's 16 crops) | 0.66 (0.59–0.72) | 0.55 (0.46–0.62) | 64 GMAC |
+| `resnet3d_192` (best epoch 4 of 12) | 0.63 (0.56–0.70) | 0.58 (0.52–0.64) | 12 GMAC |
+| `vit3d_96` (best epoch 6 of 14) | 0.61 (0.54–0.67) | 0.59 (0.51–0.65) | 4.5 GMAC |
+| `resnet3d_96` (best epoch 5 of 13) | 0.60 (0.54–0.66) | 0.57 (0.48–0.65) | 1.5 GMAC |
+
+Run 4's paired difference on the same 100 validation patients (2,000 draws, seed 13):
+
+| Run 4 minus | Removal | Insertion |
+|---|---|---|
+| `resnet3d_192` | +0.13 (+0.03 to +0.23) | +0.16 (+0.08 to +0.24) |
+| `vit3d_96` | +0.16 (+0.07 to +0.24) | +0.15 (+0.07 to +0.24) |
+| `resnet3d_96` | +0.16 (+0.08 to +0.24) | +0.17 (+0.08 to +0.28) |
+| Run 3 as it ran | +0.11 (+0.02 to +0.18) | +0.19 (+0.10 to +0.30) |
+| Crop network alone | +0.02 (−0.00 to +0.04) | +0.01 (−0.00 to +0.03) |
+
+* Run 4 is ahead of every dense baseline for both operations. Its lead comes from the
+  crop network scanning the whole scan at native resolution: over the crop network
+  alone, the transformer and scan classifier add about 0.02, not clearly above zero.
+* By generator, run 4 leads on cycle (removal 0.76 vs at most 0.58) and diffusion
+  (0.83 vs at most 0.69) but not on pix2pix (removal 0.68 vs 0.73 for `resnet3d_192`;
+  insertion 0.58 vs 0.62 for `vit3d_96`).
+* The baselines hardly learned: the training objective fell only from about 1.04 to
+  0.98–1.01 (0.91 for `resnet3d_96`, whose validation fell as it did) and the best
+  epochs were 4–6. They had the same budget and checkpoint rule as the model.
+* Compute: run 4 costs about 640 times `resnet3d_192`. Even run 3's model, reading only
+  16 crops, costs five times as much; a dense ResNet of this width on the full-resolution
+  scan would cost roughly 100–150 GMAC (cost grows with the voxel count). So reading
+  native-resolution crops everywhere is not cheaper than these dense models, and the
+  claim of lower compute is dropped (amendment of 1 Dec 2026).
+* Validation reuse: run 4's design was shaped by several looks at these scans, each
+  baseline by one, so the lead is optimistic. The frozen test plan decides the claim.
+
 ## Running it
 
 Open `notebooks/01_RSVT_TRAINING.ipynb` in Colab from GitHub and use Run all. On a
 GPU, `RUN` chooses what the run does: `"baselines"` (the default since the late evening
 of 30 Nov) trains the dense baselines that `BASELINES` lists and compares them with runs 3
-and 4, in section 12; `"place_training"` (run 4) trains the rest of the model on the
+and 4 and the crop network alone, in section 12 (with `BASELINES = []`, the default since
+1 Dec, it trains nothing and also runs on a CPU runtime); `"place_training"` (run 4) trains the rest of the model on the
 cached places of the crop network that `CROP_WEIGHTS` names, in section 12; `"hard_negative_check"` and `"scan_check"`
 run those checks in section 12 on the model `SCAN_MODEL` names; `"train"` trains the
 full model in section 13, its crop network starting from the latest passed pretraining

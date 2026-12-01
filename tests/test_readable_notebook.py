@@ -137,9 +137,10 @@ class NotebookSourceTests(unittest.TestCase):
         names=[name for name,_ in code]
         self.assertEqual(names[names.index('crop_check')+1],'training')  # the check comes before training
         cells=dict(code)
-        # 30 Nov (late): after run 4, the dense baselines on the same patients
+        # 30 Nov (late): after run 4, the dense baselines on the same patients; 1 Dec: they are trained, so the
+        # default compares them again (paired differences, crop network alone) without training
         self.assertIn('RUN = "baselines"',cells['settings'])
-        self.assertIn('BASELINES = ["resnet3d_96", "vit3d_96", "resnet3d_192"]',cells['settings'])
+        self.assertIn('BASELINES = []',cells['settings'])
         self.assertIn('baselines=BASELINES',cells['session'])
         self.assertIn('CROP_WEIGHTS = "auto"',cells['settings'])
         self.assertIn('crop_weights=CROP_WEIGHTS',cells['session'])

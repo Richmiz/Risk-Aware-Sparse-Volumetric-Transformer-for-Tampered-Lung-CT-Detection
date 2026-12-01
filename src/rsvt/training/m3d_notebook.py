@@ -50,8 +50,9 @@ class M3DNotebookSession:
         # used ("auto" = the newest that saved one). "place_training" also takes the crop network of a hard-negative
         # check of that run ("auto" = the newest).
         self.scan_model, self.crop_weights = scan_model, crop_weights
-        # RUN = "baselines": which dense baselines to train (None = all of m3d_baselines.MODELS).
-        self.baselines = tuple(baselines) if baselines else None
+        # RUN = "baselines": which dense baselines to train (None = all of m3d_baselines.MODELS; an empty list trains
+        # none and compares the finished ones again).
+        self.baselines = tuple(baselines) if baselines is not None else None
         # False: skip the full read-back of a saved store that an earlier run already read back in full.
         self.recheck_dataset = recheck_dataset
         self.project, self.code_root = Path(project).resolve(), Path(code_root).resolve()
@@ -1134,21 +1135,23 @@ class M3DNotebookSession:
         if self.run != "baselines":
             self._html(f'<p>Baselines skipped (RUN = "{self.run}").</p>')
             return None
-        device = device or ("cuda" if torch.cuda.is_available() else None)
+        from rsvt.experiments import m3d_baselines as dense
+        from rsvt.experiments import m3d_scan_check as scan
+        names = self.baselines if self.baselines is not None else tuple(settings.get("models") or dense.MODELS)
+        device = device or ("cuda" if torch.cuda.is_available() else None if names else "cpu")
         if device is None:
             self._html("<p><b>No GPU in this runtime, so the baselines wait.</b> Switch to a GPU runtime "
                        "(Runtime → Change runtime type → L4) and Run all.</p>")
             return None
-        from rsvt.experiments import m3d_baselines as dense
-        from rsvt.experiments import m3d_scan_check as scan
         parent = self.project / RUNS_RELATIVE
         trained = scan.find_trained_run(parent, self.scan_model)
-        names = self.baselines or tuple(settings.get("models") or dense.MODELS)
         rows, printer = [], self._progress_printer("[baselines]")
         if self.display_enabled:
             from IPython.display import HTML, display
+            doing = (f"training {', '.join(names)}" if names else
+                     "no training (BASELINES is empty): comparing the finished baselines again")
             self._handles = {"status": display(HTML(f"<p>Baselines on the patients of run {escape(trained['run'])}: "
-                                                    f"{escape(', '.join(names))}…</p>"), display_id=True),
+                                                    f"{escape(doing)}…</p>"), display_id=True),
                              "table": display(HTML("<p>Epoch results appear here.</p>"), display_id=True)}
 
         def progress(event):
@@ -1188,19 +1191,33 @@ class M3DNotebookSession:
         rows = [(r["label"], cell(r["removal"]), cell(r["insertion"]), compute(r["gmac_per_scan"]),
                  ", ".join(f"{g} {number(v)}" for g, v in sorted((r.get("per_generator") or {}).items())) or "—")
                 for r in result["comparison"]]
+        signed = lambda d: "—" if not d else (f"{d['difference']:+.2f}" + (
+            f" [{d['ci95'][0]:+.2f} to {d['ci95'][1]:+.2f}]" if d.get("ci95") else ""))
+        labels_by_name = {r["name"]: r["label"] for r in result["comparison"]}
+        differences = [("Run 4 minus " + labels_by_name.get(d["second"], d["second"]), signed(d.get("removal")),
+                        signed(d.get("insertion"))) for d in result.get("paired_differences") or []]
         self._html("<h3>Dense baselines against RSVT (validation)</h3>"
                    + table_html(["Model", "Removal AUROC", "Insertion AUROC", "Compute per scan", "AUROC by generator"], rows)
-                   + "<p>Brackets are 95% intervals that resample whole patients; 0.5 = chance. Every checkpoint, ours and "
-                     "the baselines', was chosen on these validation scans. Compute is multiply-accumulates per scan; for "
-                     "run 4 it is the crop network scoring the whole scan (the scan check's median). Test volumes are not "
-                     f"opened.</p><p><b>Conclusion:</b> {escape(result['interpretation'])}</p>")
+                   + "<p>Brackets are 95% intervals that resample whole patients; 0.5 = chance. Compute is "
+                     "multiply-accumulates per scan: for run 4 the crop network scanning the whole scan (the scan "
+                     "check's median) plus the scan classifier; for the crop network alone the scan only.</p>"
+                   + ("<h4>Paired differences on the same validation patients</h4>"
+                      + table_html(["Comparison", "Removal AUROC difference", "Insertion AUROC difference"], differences)
+                      + "<p>Each draw resamples whole patients once for both models; an interval above zero means run 4 "
+                        "scored higher on these scans.</p>" if differences else "")
+                   + "<p>Every checkpoint was chosen on these validation scans, and run 4's design was also shaped by "
+                     "several looks at them, so run 4's lead here is optimistic. Test volumes are not opened.</p>"
+                   + f"<p><b>Conclusion:</b> {escape(result['interpretation'])}</p>")
         figure, axis = plt.subplots(figsize=(max(6, 1.6 * len(result["comparison"])), 3.8))
         labels = [r["name"] for r in result["comparison"]]
         for j, op in enumerate(operations):
+            where = np.arange(len(labels)) + (j - .5) * .38
             values = [r[op].get("auroc") or np.nan for r in result["comparison"]]
-            errors = np.array([[v - r[op]["ci95"][0], r[op]["ci95"][1] - v] if r[op].get("ci95") else [0, 0]
-                               for v, r in zip(values, result["comparison"])]).T
-            axis.bar(np.arange(len(labels)) + (j - .5) * .38, values, .38, yerr=errors, capsize=3, label=op)
+            axis.bar(where, values, .38, label=op)
+            for x, v, r in zip(where, values, result["comparison"]):  # a row without an interval gets no error bar
+                if r[op].get("ci95"):
+                    axis.errorbar(x, v, yerr=[[v - r[op]["ci95"][0]], [r[op]["ci95"][1] - v]], fmt="none",
+                                  ecolor="black", capsize=3)
         axis.set_xticks(range(len(labels)), labels, fontsize=8, rotation=15)
         axis.axhline(.5, color="grey", linestyle=":")
         axis.set(title="Validation AUROC against authentic scans", ylim=(0, 1))
@@ -1345,8 +1362,10 @@ class M3DNotebookSession:
             if m.get("with_site_crop"):
                 text += (f"Diagnostic with the edit's crop added: tamper AUROC {m['with_site_crop']['tamper_auroc']}; "
                          f"that crop alone {m['with_site_crop']['crop_tamper_auroc']}.\n\n")
-        else:
+        elif self.run == "train":
             text += "Training has not completed yet.\n\n"
+        else:
+            text += f'No model training in this session (RUN = "{self.run}").\n\n'
         check = self.root / "crop_check" / "crop_check.json"
         if check.exists():
             text += "Crop learning check: " + json.loads(check.read_text(encoding="utf-8"))["interpretation"] + "\n\n"

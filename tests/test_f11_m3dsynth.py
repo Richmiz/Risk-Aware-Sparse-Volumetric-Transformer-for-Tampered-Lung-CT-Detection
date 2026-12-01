@@ -1847,12 +1847,52 @@ class ScanCheck(unittest.TestCase):
         from rsvt.experiments.m3d_baselines import interpret
         row = lambda name, rem, ins: {"name": name, "removal": {"auroc": rem[0], "ci95": rem[1:]},
                                       "insertion": {"auroc": ins[0], "ci95": ins[1:]}}
-        ours = row("rsvt_run4_places", (.77, .70, .82), (.74, .70, .79))
+        ours = row("rsvt_run4_places", (.76, .70, .82), (.74, .70, .79))
         self.assertIn("ahead of every dense baseline",
                       interpret([ours, row("resnet3d_96", (.6, .52, .66), (.58, .52, .63))]))
-        self.assertIn("not clearly better", interpret([ours, row("resnet3d_192", (.75, .68, .81), (.6, .55, .66))]))
+        close = [ours, row("resnet3d_192", (.75, .68, .81), (.6, .55, .66))]
+        self.assertIn("not clearly better", interpret(close))
         self.assertIn("needs rethinking", interpret([ours, row("vit3d_96", (.9, .86, .94), (.7, .66, .74))]))
         self.assertIn("nothing to compare", interpret([row("resnet3d_96", (.6, .5, .7), (.6, .5, .7))]))
+        # 1 Dec: the paired difference decides when it is known, whatever the separate intervals do.
+        pair = lambda name, rem, ins: {"second": name, "removal": {"difference": rem[0], "ci95": list(rem[1:])},
+                                       "insertion": {"difference": ins[0], "ci95": list(ins[1:])}}
+        text = interpret(close, [pair("resnet3d_192", (.02, .01, .03), (.14, .08, .2))])
+        self.assertIn("ahead of every dense baseline", text)
+        self.assertIn("paired difference +0.02, 95% interval +0.01 to +0.03", text)
+        self.assertIn("not clearly better", interpret(close, [pair("resnet3d_192", (.02, -.01, .05), (.14, .08, .2))]))
+        self.assertIn("needs rethinking", interpret(close, [pair("resnet3d_192", (-.05, -.09, -.01), (.14, .08, .2))]))
+        crop = pair("crop_network_alone", (.021, -.0, .043), (.015, -.003, .031))
+        text = interpret(close, [pair("resnet3d_192", (.13, .03, .23), (.16, .08, .24)), crop])
+        self.assertIn("Over the crop network alone, run 4 adds +0.02 (-0.00 to +0.04) for removal", text)
+        self.assertIn("not from the transformer on top", text)
+        clear = interpret(close, [pair("resnet3d_192", (.13, .03, .23), (.16, .08, .24)),
+                                  pair("crop_network_alone", (.1, .05, .15), (.1, .05, .15))])
+        self.assertNotIn("not from the transformer", clear)
+
+    def test_paired_auroc_difference_resamples_patients_once_for_both_models(self):
+        from rsvt.experiments import m3d_scan_check as scan
+        rng = np.random.default_rng(3)
+        first, second = {}, {}
+        for p in range(30):
+            for j, (kind, op) in enumerate((("authentic", ""), ("manipulated", "removal"), ("manipulated", "insertion"),
+                                            ("manipulated", "removal"))):
+                first[f"{p}:{j}"] = (f"P{p}", kind, op, float(kind == "manipulated") + rng.normal(0, .6))
+                second[f"{p}:{j}"] = (f"P{p}", kind, op, rng.normal(0, 1))
+        second["only_here"] = ("P99", "manipulated", "removal", 9.)  # scored by one model only: left out
+        d = scan.paired_auroc_difference(first, second, "removal", resamples=300, seed=1)
+        scores = lambda s, kind, op="": [v[3] for k, v in s.items() if k in first and v[1] == kind and (not op or v[2] == op)]
+        expected = (scan._auroc(scores(first, "manipulated", "removal"), scores(first, "authentic"))
+                    - scan._auroc(scores(second, "manipulated", "removal"), scores(second, "authentic")))
+        self.assertAlmostEqual(d["difference"], expected, places=12)
+        self.assertEqual((d["patients"], d["volumes"]), (30, 90))  # authentic + two removals per patient
+        self.assertLess(d["ci95"][0], d["difference"])
+        self.assertLess(d["difference"], d["ci95"][1])
+        self.assertGreater(d["ci95"][0], 0)  # an informative score against noise
+        self.assertEqual(d["share_at_or_below_zero"], 0.)
+        same = scan.paired_auroc_difference(first, first, "insertion", resamples=50)
+        self.assertEqual((same["difference"], same["ci95"]), (0., [0., 0.]))  # one resample serves both models
+        self.assertIsNone(scan.paired_auroc_difference(first, {}, "removal"))
 
     def test_hard_negative_conclusions(self):
         from rsvt.experiments.m3d_hard_negative_check import interpret
@@ -1943,6 +1983,34 @@ class ScanCheck(unittest.TestCase):
             self.assertIn(name, records)
         self.assertIn("Dense baselines (vit_tiny) on the patients of run " + self.RUN,
                       (dense.root / "run_overview.md").read_text(encoding="utf-8"))
+        # 1 Dec: BASELINES = [] trains nothing and needs no GPU; the comparison gains the crop network alone and
+        # run 4's paired differences, and the overview no longer says training is unfinished.
+        from rsvt.experiments import m3d_baselines as dense_module
+        twin = dense.root / "baselines/vit_tiny/best_validation_predictions.json"  # run 4's own scores as a baseline
+        twin.write_bytes((run4.root / "place_training/best_validation_predictions.json").read_bytes())
+        again = M3DNotebookSession(root / "project", REPO, run="baselines", baselines=(), **common)
+        with mock.patch.object(torch.cuda, "is_available", return_value=False), \
+                mock.patch.object(dense_module, "train_one", side_effect=AssertionError("trained")):
+            result = again.run_check(models=self.TINY, resamples=10)
+        self.assertEqual(result["trained_here"], [])
+        names = [r["name"] for r in result["comparison"]]
+        self.assertTrue({"rsvt_run3_router", "rsvt_run4_places", "crop_network_alone", "vit_tiny"} <= set(names))
+        self.assertEqual({d["first"] for d in result["paired_differences"]}, {"rsvt_run4_places"})
+        self.assertEqual({d["second"] for d in result["paired_differences"]}, set(names) - {"rsvt_run4_places"})
+        same = next(d for d in result["paired_differences"] if d["second"] == "vit_tiny")
+        scored = [same[op] for op in ("removal", "insertion") if same[op] is not None]
+        self.assertTrue(scored)
+        for difference in scored:  # identical scores on identical patients: exactly zero, every draw
+            self.assertEqual(difference["difference"], 0.)
+            self.assertEqual(difference["ci95"], [0., 0.])
+        crop = next(r for r in result["comparison"] if r["name"] == "crop_network_alone")
+        run4 = next(r for r in result["comparison"] if r["name"] == "rsvt_run4_places")
+        self.assertGreater(run4["gmac_per_scan"], crop["gmac_per_scan"])  # the scan plus the scan classifier
+        self.assertIsNotNone(next(r for r in result["comparison"] if r["name"] == "rsvt_run3_router")["gmac_per_scan"])
+        again.verify_saved()
+        overview = (again.root / "run_overview.md").read_text(encoding="utf-8")
+        self.assertIn('No model training in this session (RUN = "baselines")', overview)
+        self.assertNotIn("Training has not completed yet", overview)
 
 
 class BoxRuleAndLabelTail(unittest.TestCase):

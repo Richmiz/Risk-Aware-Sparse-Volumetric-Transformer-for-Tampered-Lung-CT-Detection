@@ -1,6 +1,6 @@
 """Dense baselines on the same patients: 3D ResNet-50 and 3D ViT reading the whole scan (30 Nov 2026).
 
-Run 4 (30 Nov 2026) reached validation AUROC 0.77 for removal and 0.74 for insertion: run 3's model with the
+Run 4 (30 Nov 2026) reached validation AUROC 0.76 for removal and 0.74 for insertion: run 3's model with the
 hard-negative crop network choosing 16 native-resolution places per scan. Whether that is good needs the comparison
 the research question names: dense 3D CNN and ViT baselines trained on the same data.
 
@@ -21,8 +21,14 @@ run's weights, and no tail-risk term; left-right flips with probability 0.5. Eac
 the comparison includes every finished baseline in project Drive, so an interrupted run can be completed with the
 remaining names. Compute is counted as multiply-accumulates per scan (convolution and linear hooks plus attention).
 
-Validation chose every checkpoint here, as in every run, so all scores are optimistic in the same way. Train/
-validation only; no test volume is opened. Exploratory: the rules in `interpret` describe the result.
+The comparison (1 Dec 2026) also holds the crop network alone (its largest crop score over the whole-scan scan) and,
+for run 4 against every other row, the paired difference in AUROC with a 95% interval that resamples whole patients
+once per draw for both models. With no names to train, the finished baselines are compared again without training.
+
+Validation chose every checkpoint here, as in every run, and run 4's design was also shaped by several looks at the
+same validation scans while each baseline had one, so run 4's lead here is optimistic. Train/validation only; no
+test volume is opened. Exploratory: the rules in `interpret` describe the result; the frozen test plan is in
+`docs/protocol_decisions.md` (amendment of 1 Dec 2026).
 """
 
 from __future__ import annotations
@@ -42,6 +48,7 @@ from torch.nn import functional as F
 
 from rsvt.data.m3dsynth_dataset import COARSE_SHAPE, AreaResampler, _rng
 from rsvt.data.m3dsynth_store import digest_json, sha256_path, write_json
+from rsvt.experiments import m3d_hard_negative_check as negatives
 from rsvt.experiments import m3d_place_training as places
 from rsvt.experiments import m3d_scan_check as scan
 from rsvt.experiments.m3d_crop_check import OPERATIONS
@@ -296,46 +303,108 @@ def _newest(parent, pattern, run):
     return None, None
 
 
-def comparison(parent, trained, config, baselines):
-    """Rows of the final table: run 3 as it ran, run 4, the crop network alone, and every finished baseline."""
-    rows = []
-    saved = json.loads((Path(trained["folder"]) / "training/best_validation_predictions.json").read_text(encoding="utf-8"))
+REFERENCE, CROP_ALONE = "rsvt_run4_places", "crop_network_alone"
+
+
+def _read(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def _scores(rows, key="tamper_probability"):
+    """volume_id -> (patient, kind, operation, score) from saved per-volume rows."""
+    return {r["volume_id"]: (r["patient_id"], r["kind"], r["operation"], r[key]) for r in rows if r.get(key) is not None}
+
+
+def comparison(parent, trained, config, baselines, resamples=2000, seed=13):
+    """Rows of the final table (run 3 as it ran, run 4, the crop network alone, every finished baseline) and each
+    row's per-volume validation scores, for paired differences."""
+    rows, scores = [], {}
+    saved = _read(Path(trained["folder"]) / "training/best_validation_predictions.json")
     ran = trainer.volume_metrics(saved, config["evaluation"]["fpr_targets"])
-    rows.append({"name": "rsvt_run3_router", "label": "RSVT run 3 (router's 16 crops)",
-                 **{op: {"auroc": ran[op + "_auroc"], "ci95": None} for op in OPERATIONS}, "gmac_per_scan": None})
-    run4, _ = _newest(parent, "c2f_*/place_training/" + places.RESULT, trained["run"])
+    run4, run4_path = _newest(parent, "c2f_*/place_training/" + places.RESULT, trained["run"])
     check, _ = _newest(parent, "c2f_*/scan_check/" + scan.RESULT, trained["run"])
-    crop_scan = (check or {}).get("cost", {}).get("crop_scan_gmac_per_scan_median")
+    cost = (check or {}).get("cost", {})
+    crop_scan, model = cost.get("crop_scan_gmac_per_scan_median"), cost.get("model_gmac_per_scan_median")
+    rows.append({"name": "rsvt_run3_router", "label": "RSVT run 3 (router's 16 crops)",
+                 **places.intervals(saved, resamples, seed), "gmac_per_scan": model,
+                 "per_generator": ran["per_generator_auroc"]})
+    scores["rsvt_run3_router"] = _scores(saved)
     if run4:
-        rows.append({"name": "rsvt_run4_places", "label": "RSVT run 4 (crop network's 16 places, trained)",
-                     **{op: run4["selected"]["intervals"][op] for op in OPERATIONS}, "gmac_per_scan": crop_scan,
+        predictions = _read(run4_path.parent / places.PREDICTIONS)
+        rows.append({"name": REFERENCE, "label": "RSVT run 4 (crop network's 16 places, trained)",
+                     **{op: run4["selected"]["intervals"][op] for op in OPERATIONS},
+                     "gmac_per_scan": crop_scan + (model or 0) if crop_scan is not None else None,
                      "per_generator": run4["selected"]["metrics"]["per_generator_auroc"]})
+        scores[REFERENCE] = _scores(predictions)
+        folder = Path(parent) / run4["crop_weights"]["run"] / "hard_negative_check"
+        if (folder / negatives.VOLUMES).exists():
+            detection = _read(folder / negatives.RESULT)["after"]["detection"]["largest_crop"]
+            crop = _scores(_read(folder / negatives.VOLUMES)["records"], "largest_crop_logit_after")
+            generator = {r["volume_id"]: r["generator"] for r in predictions if r["kind"] == "manipulated"}
+            negative = [s for _, kind, _, s in crop.values() if kind == "authentic"]
+            by_generator = {g: scan._auroc([s for v, (_, kind, _, s) in crop.items()
+                                            if kind == "manipulated" and generator.get(v) == g], negative)
+                            for g in sorted(set(generator.values()))}
+            rows.append({"name": CROP_ALONE, "label": "Crop network alone (largest crop score, no transformer)",
+                         **{op: {"auroc": detection[op]["auroc"], "ci95": detection[op]["ci95"]} for op in OPERATIONS},
+                         "gmac_per_scan": crop_scan, "per_generator": by_generator})
+            scores[CROP_ALONE] = crop
     for name, result in sorted(baselines.items()):
         rows.append({"name": name, "label": f"Baseline {name}", **{op: result["intervals"][op] for op in OPERATIONS},
                      "gmac_per_scan": result["gmac_per_scan"], "per_generator": result["metrics"]["per_generator_auroc"]})
-    return rows
+        predictions = Path(result["folder"]) / "best_validation_predictions.json"
+        if predictions.exists():  # a model without an eligible checkpoint saved none: no paired difference
+            scores[name] = _scores(_read(predictions))
+    return rows, scores
 
 
-def interpret(rows):
-    ours = next((r for r in rows if r["name"] == "rsvt_run4_places"), None)
+def paired(scores, rows, resamples=2000, seed=13):
+    """Run 4 minus every other row, per operation, on the same validation patients (paired bootstrap)."""
+    if REFERENCE not in scores:
+        return []
+    return [{"first": REFERENCE, "second": r["name"],
+             **{op: scan.paired_auroc_difference(scores[REFERENCE], scores[r["name"]], op, resamples, seed)
+                for op in OPERATIONS}}
+            for r in rows if r["name"] != REFERENCE and r["name"] in scores]
+
+
+def interpret(rows, differences=None):
+    """Run 4 against the best dense baseline per operation: by the paired difference when it is known (ahead or behind
+    when its 95% interval excludes zero), otherwise by whether the two intervals overlap."""
+    ours = next((r for r in rows if r["name"] == REFERENCE), None)
     dense = [r for r in rows if r["name"] in MODELS]
     if ours is None or not dense:
         return "Run 4 or the baselines are missing, so there is nothing to compare yet."
-    parts, behind = [], []
+    against = {d["second"]: d for d in differences or []}
+    parts, behind, level = [], [], []
     for op in OPERATIONS:
         best = max(dense, key=lambda r: r[op]["auroc"] or 0)
         a, b = ours[op], best[op]
-        overlap = bool(a["ci95"] and b["ci95"] and a["ci95"][0] <= b["ci95"][1] and b["ci95"][0] <= a["ci95"][1])
-        relation = ("level with" if overlap else "ahead of" if a["auroc"] > b["auroc"] else "behind")
-        if relation == "behind":
-            behind.append(op)
+        d = (against.get(best["name"]) or {}).get(op)
+        if d and d.get("ci95"):
+            low, high = d["ci95"]
+            relation = "ahead of" if low > 0 else "behind" if high < 0 else "level with"
+            evidence = f"paired difference {d['difference']:+.2f}, 95% interval {low:+.2f} to {high:+.2f}"
+        else:
+            overlap = bool(a["ci95"] and b["ci95"] and a["ci95"][0] <= b["ci95"][1] and b["ci95"][0] <= a["ci95"][1])
+            relation = "level with" if overlap else "ahead of" if a["auroc"] > b["auroc"] else "behind"
+            evidence = "intervals " + ("overlap" if overlap else "do not overlap")
+        (behind if relation == "behind" else level if relation == "level with" else []).append(op)
         parts.append(f"{op}: run 4 {a['auroc']:.2f} vs best baseline {best['name']} {b['auroc']:.2f} ({relation}; "
-                     "intervals " + ("overlap" if overlap else "do not overlap") + ")")
+                     f"{evidence})")
     text = "On validation, " + "; ".join(parts) + "."
+    crop = against.get(CROP_ALONE) or {}
+    if all((crop.get(op) or {}).get("ci95") for op in OPERATIONS):
+        text += (" Over the crop network alone, run 4 adds " + "; ".join(
+            f"{crop[op]['difference']:+.2f} ({crop[op]['ci95'][0]:+.2f} to {crop[op]['ci95'][1]:+.2f}) for {op}"
+            for op in OPERATIONS) + ".")
+        if any(crop[op]["ci95"][0] <= 0 for op in OPERATIONS):
+            text += (" That gain is not clearly above zero, so most of run 4's lead comes from the crop network scanning "
+                     "the whole scan at full resolution, not from the transformer on top.")
     if behind:
         return text + (" A dense model does better for " + " and ".join(behind) + ", so the crop-network approach needs "
                        "rethinking before more tuning; compare where each succeeds by generator.")
-    if any("level with" in p for p in parts):
+    if level:
         return text + (" Run 4 is not clearly better than the dense baselines yet; the case for the method then rests on "
                        "what it costs and on improving the weak generators, and the test set should wait.")
     return text + " Run 4 is ahead of every dense baseline; fix the comparison before the test set is opened."
@@ -346,7 +415,8 @@ def interpret(rows):
 
 def train_baselines(store, trained, output_dir, *, names=tuple(MODELS), device="cuda", runs_parent=None,
                     resamples=2000, models=None, progress=None):
-    """Train the named baselines on the trained run's patients and settings; compare them with runs 3 and 4."""
+    """Train the named baselines on the trained run's patients and settings; compare them with runs 3 and 4 and the
+    crop network alone. With no names, nothing is trained or copied: the finished baselines are compared again."""
     specs = models or MODELS
     unknown = [n for n in names if n not in specs]
     if unknown:
@@ -360,27 +430,34 @@ def train_baselines(store, trained, output_dir, *, names=tuple(MODELS), device="
         raise ValueError("The trained run used another dataset manifest than this store")
     config = trainer.validate_config(json.loads((training / "resolved_config.json").read_text(encoding="utf-8")))
     train, validation = trainer.build_datasets(store, config)
-    store.localize(train.rows + validation.rows, progress=progress)
+    if names:
+        store.localize(train.rows + validation.rows, progress=progress)
     results, views = {}, {}
     for name in names:
         spec = specs[name]
         if spec["size"] not in views:
             views[spec["size"]] = Views(store, train.rows + validation.rows, spec["size"], device, progress)
-        results[name] = train_one(name, spec, views[spec["size"]], train, validation, config, device, output,
-                                  resamples=resamples, progress=progress)
+        results[name] = {**train_one(name, spec, views[spec["size"]], train, validation, config, device, output,
+                                     resamples=resamples, progress=progress), "folder": str(output / name)}
         if progress:
             progress({"stage": "baseline_done", "model": name, "best_epoch": results[name]["best_epoch"],
                       **{op: results[name]["intervals"][op]["auroc"] for op in OPERATIONS}})
     everything = {**(finished(runs_parent, digest_json(config)) if runs_parent else {}), **results}
-    rows = comparison(runs_parent or output.parent.parent, trained, config, everything)
+    seed = config["training"]["seed"]
+    rows, scores = comparison(runs_parent or output.parent.parent, trained, config, everything, resamples, seed)
+    differences = paired(scores, rows, resamples, seed)
     result = {"schema_version": SCHEMA, "model": {"run": trained["run"]}, "trained_here": list(names),
               "baselines": {n: {k: v for k, v in r.items() if k != "history"} for n, r in everything.items()},
-              "comparison": rows, "interpretation": interpret(rows),
+              "comparison": rows, "paired_differences": differences, "interpretation": interpret(rows, differences),
               "design": ("dense whole-scan baselines on the trained run's patients, batches, schedule, early stopping "
                          "and checkpoint rule; class-balanced BCE plus removal BCE, no tail risk; left-right flips"),
+              "compute_scope": ("multiply-accumulates per scan: run 4 = the crop network scanning the whole scan plus the "
+                                "whole scan classifier (an upper bound); crop network alone = the scan; run 3 = the "
+                                "model reading the router's crops; baselines = one forward pass"),
               "validation_volumes": dict(Counter(v["operation"] or "authentic" for v in validation.rows)),
-              "scope": ("exploratory; validation chose every checkpoint (ours and the baselines'), so all scores are "
-                        "optimistic in the same way; the test set is not opened"),
+              "scope": ("exploratory; validation chose every checkpoint, and run 4's design was also shaped by several "
+                        "looks at these validation scans while each baseline had one, so run 4's lead here is "
+                        "optimistic; the test set is not opened"),
               "test_volumes_opened": 0}
     write_json(output / RESULT, result)
     return result

@@ -317,6 +317,36 @@ def auroc_interval(positive, negative, resamples=2000, seed=13):
     return [float(np.percentile(draws, 2.5)), float(np.percentile(draws, 97.5))] if draws else None
 
 
+def paired_auroc_difference(first, second, operation, resamples=2000, seed=13):
+    """AUROC of `first` minus AUROC of `second` (removal or insertion against authentic scans) on the volumes both
+    scored, with a 95% percentile interval from one patient resample per draw for both models (a paired bootstrap).
+    `first` / `second` map volume_id to (patient, kind, operation, score)."""
+    shared = sorted(set(first) & set(second))
+    rows = [v for v in shared if first[v][1] == "authentic" or (first[v][1] == "manipulated" and first[v][2] == operation)]
+    patients = sorted({first[v][0] for v in rows})
+    groups = defaultdict(lambda: ([], [], [], []))  # per patient: positives and negatives of each model
+    for v in rows:
+        slot = 0 if first[v][1] == "manipulated" else 1
+        groups[first[v][0]][slot].append(first[v][3])
+        groups[first[v][0]][slot + 2].append(second[v][3])
+    groups = [tuple(np.asarray(x, float) for x in groups[p]) for p in patients]
+
+    def difference(chosen):
+        parts = [np.concatenate([groups[c][k] for c in chosen]) if len(chosen) else np.zeros(0) for k in range(4)]
+        a, b = _auroc(parts[0], parts[1]), _auroc(parts[2], parts[3])
+        return None if a is None or b is None else a - b
+    point = difference(range(len(patients)))
+    if point is None:
+        return None
+    rng = np.random.default_rng(seed)
+    draws = [d for d in (difference(rng.integers(0, len(patients), len(patients))) for _ in range(resamples))
+             if d is not None]
+    return {"difference": float(point),
+            "ci95": [float(np.percentile(draws, 2.5)), float(np.percentile(draws, 97.5))] if draws else None,
+            "share_at_or_below_zero": float(np.mean(np.asarray(draws) <= 0)) if draws else None,
+            "patients": len(patients), "volumes": len(rows)}
+
+
 def score_of(record, name):
     if name == "router":
         return (record.get("router") or {}).get("tamper_probability")

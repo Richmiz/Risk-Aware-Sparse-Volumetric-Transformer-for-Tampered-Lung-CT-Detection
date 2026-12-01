@@ -225,16 +225,58 @@ pairs held (removal 98%, insertion 99%). Pix2pix stayed weak (0.61 / 0.56; inser
 
 ## Amendment 30 November 2026 (late) — run 4 result and the dense baselines
 
-Run 4 (`c2f_20261130T130007_758462Z`, commit `ecd2bb8`) reached validation AUROC 0.77 (0.70–0.82) for removal and 0.74
+Run 4 (`c2f_20261130T130007_758462Z`, commit `ecd2bb8`) reached validation AUROC 0.76 (0.70–0.82) for removal and 0.74
 (0.70–0.79) for insertion at epoch 30 of 30 (run 3 as it ran: 0.66 / 0.55), from 0.73 / 0.74 before training. By
 generator: cycle 0.76 / 0.80, diffusion 0.83 / 0.83, pix2pix 0.68 / 0.58.
 
 | Decision | Status | Rule |
 |---|---|---|
-| Run 4's rule ("crop network for pix2pix next") | Deferred (user decision) | The dense baselines first: whether 0.77 / 0.74 is good depends on them |
+| Run 4's rule ("crop network for pix2pix next") | Deferred (user decision) | The dense baselines first: whether 0.76 / 0.74 is good depends on them |
 | Next GPU run | Changed | `RUN = "baselines"` (notebook default): 3D ResNet-50 on the 96³ and 192³ whole-scan views and a 3D ViT on the 96³ view, on run 3's patients, batches, schedule, early stopping and checkpoint rule; class-balanced BCE plus removal BCE, no tail risk; left-right flips |
 | Comparison | Added (exploratory) | One table of run 3, run 4 and every finished baseline trained on the same configuration, with patient-level intervals, compute per scan and AUROC by generator; per operation run 4 is called ahead, level (intervals overlap) or behind the best baseline |
 | Large files | Noted | Files over the Drive connector's 10 MB download limit are checked by size against their receipts; the rest by SHA-256 |
+
+## Amendment 1 December 2026 — dense baseline result and the frozen test plan
+
+The dense baselines (`c2f_20261130T154034_907587Z`, commit `cc8838e`) reached validation AUROC 0.63 (0.56–0.70) for
+removal and 0.58 (0.52–0.64) for insertion at best (`resnet3d_192`; `vit3d_96` 0.61 / 0.59, `resnet3d_96` 0.60 /
+0.57), at 1.5–12 GMAC per scan. On the same 100 validation patients run 4 is ahead of `resnet3d_192` by +0.13 (95%
+interval +0.03 to +0.23) for removal and +0.16 (+0.08 to +0.24) for insertion (paired patient bootstrap), and ahead
+of the other two by similar margins. Over the crop network alone (its largest crop score) run 4 adds +0.02 (−0.00 to
++0.04) and +0.01 (−0.00 to +0.03). Run 4 costs about 7.8 TMAC per scan (2.9 s on an L4), about 640 times
+`resnet3d_192`. Run 4 does not lead on pix2pix. Details in [rsvt_c2f_m3dsynth.md](rsvt_c2f_m3dsynth.md).
+
+Correction: the amendment of 30 November (late) first gave run 4's removal AUROC as 0.77; every saved file gives
+0.7650 (0.76). The rounding slip is corrected above, in the method description, the notebook and a docstring.
+
+| Decision | Status | Rule |
+|---|---|---|
+| Research question | Changed (user decision, 1 Dec) | Does reading native-resolution crops chosen over the whole scan (run 4) detect nodule removal and insertion in chest CT more accurately than dense 3D CNN and ViT models reading the whole scan, and at what compute? Removal remains the endpoint of main interest |
+| Compute claim | Dropped | Lower compute than the dense baselines is no longer claimed: run 3's model alone (16 crops) already costs five times `resnet3d_192`, and a scan without overlap would still cost about 1 TMAC. Compute is reported beside accuracy instead |
+| More training before the test | None | No model, setting or threshold changes before the test run. A cheaper scan may still be explored on validation for an accuracy-against-cost curve, but only as a secondary, separately labelled analysis |
+| Comparison report | Changed | `baselines.json` also holds the crop network alone, run 3's intervals and compute, and run 4's paired differences with every row; the paired difference decides "ahead / level / behind". `BASELINES = []` (notebook default) trains nothing |
+| Test set | Frozen plan below | Written before any test patient was acquired or opened (`test_volumes_opened: 0` in every run so far) |
+
+### Frozen test plan
+
+Nothing in this plan changes once it is pushed. Anything changed after test scores exist is reported separately as
+post hoc (see the note at the end of this file).
+
+| Item | Rule |
+|---|---|
+| Test data | Every patient of the publisher's test partition (150), the three generators (CycleGAN, pix2pix, diffusion), both operations, and the LIDC-IDRI source series of those patients as authentic scans. Acquired and verified with the same rules as training and validation (archive comparison while streaming, box and mask checks, checksums), into a test store kept apart from the training store. Ineligible samples are counted by reason and not replaced. This needs another pass over the three author archives (about 474 GB streamed) |
+| Run once | One test run scores every model below from the frozen files, after checking each file's SHA-256. If it fails before scores are written it may be repeated unchanged; once scores are written, no model, setting, threshold or scoring code changes |
+| Run 4 (primary model) | `c2f_20261130T130007_758462Z/place_training/best.pt` (epoch 30), SHA-256 `b6c8cf720edc7d7d408ff753867945a0bee5838b9f76e85614d4a96c78f2ed91`, with the crop network `c2f_20261130T104011_300487Z/hard_negative_check/crop_network.pt`, SHA-256 `53ed0aa8ebb549bd0ed5918b73459468bc2e58f0f36694b4de1aec861235849d`. 48 mm crops on a half-crop lattice over the whole scan (stride fraction 0.5), the body test on the scan's own coarse view, top 16 distinct places, hard top-K. Score: tamper probability |
+| Crop network alone | The same crop network and scan. Score: the largest crop logit |
+| Dense baselines | `c2f_20261130T154034_907587Z/baselines/`: `resnet3d_192/best.pt` `3485d3d5f97f7a976d6bbed0fc92a60c33ff9aef1d53e9ca96f4e392fe0576ed`, `vit3d_96/best.pt` `7f49a461baeb2f310d3389bcc4f82599d752bb369b9073f43a2d170ad8e83129`, `resnet3d_96/best.pt` `babdb20c5910c3e7c443c2e96b1c43a1403f3eee755dab336163087193a0e506`. Whole-scan views built as in training. Score: tamper probability |
+| Run 3 as it ran (reference) | `c2f_20261127T120709_566644Z`, epoch 12, weights SHA-256 `740aaf693baa7260d82238784c6bc9d17a2fb75ad88ad7ffc490e7e152fb7412`, the router's 16 crops. Reported, not tested |
+| Primary endpoint | Removal AUROC against authentic test scans |
+| Primary comparison | Run 4 minus `resnet3d_192` (the dense baseline with the highest validation removal AUROC, fixed now), removal AUROC. Paired bootstrap over test patients (each draw resamples patients once for both models), 2,000 draws, seed 13, percentile 95% interval (`m3d_scan_check.paired_auroc_difference`) |
+| Key secondary comparison | Run 4 minus the crop network alone, removal then insertion: does the transformer add accuracy? |
+| Secondary | Insertion AUROC, run 4 minus `vit3d_96` (the best dense baseline for insertion on validation); every model's AUROC with patient-level intervals; AUROC by generator; recall at the thresholds that flagged 5% and 10% of validation authentic scans, each fixed from that model's saved validation predictions, with the observed test false-positive rate |
+| Wording | Interval above zero: "higher". Including zero: "no clear difference" (never "equivalent"). Below zero: "lower". No p-values and no multiplicity adjustment; only the primary and key secondary comparisons support claims, the rest is descriptive |
+| Compute | For every model on the test scans: multiply-accumulates per scan (median; hooks plus analytic attention, as on validation) and wall time per scan on the test run's GPU (median, after warm-up) for the whole pipeline: run 4 = scan plus scan classifier, crop network alone = scan, dense = whole-scan view plus forward pass |
+| Stated in advance | Pix2pix is run 4's weakest generator on validation and is not expected to improve. Validation results stay exploratory. CT-GAN stays out until its identities are reconciled |
 
 Kelanjutan QA 13 November: run `qa_20261113T005049_219029Z` telah direview dari
 Drive. Semua 103 file metadata cocok checksum; 300 hash header sampel cocok F01;

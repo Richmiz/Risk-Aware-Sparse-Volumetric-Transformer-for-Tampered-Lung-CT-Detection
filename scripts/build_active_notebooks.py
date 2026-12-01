@@ -45,9 +45,15 @@ classifier reading the top 16 places to 0.73 / 0.74. `RUN` defaults to run 4 ("p
 that crop network (`CROP_WEIGHTS`) is frozen, its top 16 places of every scan are cached, and
 the rest of the model trains on them with run 3's objective and checkpoint rule.
 
-30 Nov 2026 (late): run 4 reached 0.77 / 0.74. `RUN` defaults to the dense baselines ("baselines"):
-3D ResNet-50 and 3D ViT on the 96^3 whole-scan view and the ResNet on a 192^3 view, on run 3's
-patients, batches, schedule and checkpoint rule (`BASELINES` names which), compared with runs 3 and 4.
+30 Nov 2026 (late): run 4 reached 0.76 / 0.74 (corrected 1 Dec; first written as 0.77). `RUN`
+defaults to the dense baselines ("baselines"): 3D ResNet-50 and 3D ViT on the 96^3 whole-scan view
+and the ResNet on a 192^3 view, on run 3's patients, batches, schedule and checkpoint rule
+(`BASELINES` names which), compared with runs 3 and 4.
+
+1 Dec 2026: the baselines are trained (best 0.63 / 0.59; run 4 ahead by 0.13 / 0.16 on the same
+patients). `BASELINES = []` is the default: Run all trains nothing and needs no GPU; it compares the
+finished baselines again with the crop network alone and run 4's paired differences, so that table
+is saved in Drive. The frozen test plan is in docs/protocol_decisions.md; the test run is not built.
 """
 
 from copy import deepcopy
@@ -144,9 +150,11 @@ def training_notebook():
         'before training. This takes hours; keep the tab open.\n'
         '2. **Then on a GPU runtime** (Runtime → Change runtime type → L4): it opens the saved dataset (read back in full '
         'once; later runs skip that unless `RECHECK_DATASET = True`), reuses the checks and then does what `RUN` says. '
-        'The default, `RUN = "baselines"`, trains the dense comparison models (3D ResNet-50 and 3D ViT reading the whole '
-        'scan; `BASELINES` names which) on the same patients and settings as the model and compares them with runs 3 '
-        'and 4 (roughly 1½–2 hours for all three). `RUN = "place_training"` (run 4) freezes the crop network of the '
+        'The default, `RUN = "baselines"` with `BASELINES = []`, trains nothing: it compares the finished dense '
+        'baselines (3D ResNet-50 and 3D ViT reading the whole scan) with runs 3 and 4 and the crop network alone, '
+        'including run 4\'s paired differences on the same patients, and saves that table (minutes; no GPU needed). '
+        'Listing names in `BASELINES` trains those models (roughly 1½–2 hours for all three). '
+        '`RUN = "place_training"` (run 4) freezes the crop network of the '
         'newest hard-negative check (`CROP_WEIGHTS`), lets it pick the 16 most suspicious places in every training and '
         'validation scan once, and trains the rest of the model on them. `RUN = "hard_negative_check"` fine-tunes only '
         'the crop network on the crops it wrongly flags in unedited training scans, then scans every validation scan '
@@ -183,12 +191,13 @@ def training_notebook():
          '`"scan_check"`, `SCAN_MODEL = "auto"` uses the selected model of the newest training run that saved one; a '
          'run folder names another. With `RUN = "place_training"`, `CROP_WEIGHTS = "auto"` takes the crop network of '
          'the newest hard-negative check of that run; a run folder names another check. With `RUN = "baselines"`, '
-         '`BASELINES` lists the dense models to train; finished ones from earlier runs are kept in the comparison, so '
-         'after a disconnect list only the missing ones.',
+         '`BASELINES` lists the dense models to train (`resnet3d_96`, `vit3d_96`, `resnet3d_192`); finished ones from '
+         'earlier runs are kept in the comparison, so after a disconnect list only the missing ones. `[]` trains none '
+         'and compares the finished ones again.',
          'PROJECT = "/content/drive/MyDrive/Research/LUNG-CT-SCAN"\n'
          f'REPOSITORY = "{REPOSITORY}"\n'
          'RUN = "baselines"          # dense baselines; or "place_training" (run 4), "train", or a check\n'
-         'BASELINES = ["resnet3d_96", "vit3d_96", "resnet3d_192"]  # RUN = "baselines": models to train\n'
+         'BASELINES = []             # RUN = "baselines": models to train; [] = compare the finished ones again\n'
          'SCAN_MODEL = "auto"        # run 4 and checks: the trained run they use; "auto" = newest with a selected model\n'
          'CROP_WEIGHTS = "auto"      # run 4: crop network of the newest hard-negative check of that run\n'
          'FINE_INIT = "auto"         # crop network start: "auto" = latest passed pretraining check; "" = random\n'
@@ -259,17 +268,21 @@ def training_notebook():
          'evidence is read only there. The table compares this with running the same encoder over the whole native volume.',
          'if session.has_store():\n    parameter_count = session.show_model()\n'),
         ('crop_check','12. Baselines, run 4, or a check, as RUN says',
-         'Why: run 4 (30 Nov 2026) reached validation AUROC 0.77 for removal and 0.74 for insertion; whether that is good '
-         'needs dense models trained on the same data. With `RUN = "baselines"` (the default) this trains a 3D ResNet-50 '
-         'and a 3D ViT on the 96³ whole-scan view and the ResNet on a 192³ view (`BASELINES`), with run 3\'s patients, '
-         'batches, learning-rate schedule, early stopping and checkpoint rule and a standard loss, then shows one table: '
-         'run 3, run 4 and each baseline, with removal and insertion AUROC, 95% intervals, compute per scan and AUROC by '
-         'generator. Each model is saved when it finishes. Roughly 1½–2 hours on an L4 for all three. '
+         'Why: run 4 (30 Nov 2026) reached validation AUROC 0.76 for removal and 0.74 for insertion, and the dense '
+         'baselines trained on the same patients (30 Nov) reached at best 0.63 and 0.59. With `RUN = "baselines"` and '
+         '`BASELINES = []` (the default) nothing is trained and no GPU is needed: this shows one table of run 3, run 4, '
+         'the crop network alone (its largest crop score, without the transformer) and each finished baseline, with '
+         'removal and insertion AUROC, 95% intervals, compute per scan and AUROC by generator, then run 4\'s paired '
+         'differences against each of them on the same validation patients, and saves it to Drive. Listing names in '
+         '`BASELINES` trains those baselines first: a 3D ResNet-50 and a 3D ViT on the 96³ whole-scan view and the '
+         'ResNet on a 192³ view, with run 3\'s patients, batches, learning-rate schedule, early stopping and checkpoint '
+         'rule and a standard loss; each model is saved when it finishes (roughly 1½–2 hours on an L4 for all three). '
+         'The test set stays closed: its frozen plan is in docs/protocol_decisions.md (1 Dec 2026). '
          'Background to the other options: run 3 (27 Nov 2026) scored 0.93 for removal and 0.87 for insertion with the edit\'s crop '
          'added, but its router found the edit in only 55% and 35% of scans (0.66 and 0.55 as it ran). The scan check '
          '(30 Nov) let the crop network choose the places instead; the hard-negative check then trained it on its own '
          'false alarms, after which run 3\'s scan classifier, not retrained, scored 0.73 and 0.74 on its top 16 places. '
-         'With `RUN = "place_training"` (the default) this is run 4: the crop network of the newest hard-negative check '
+         'With `RUN = "place_training"` this is run 4: the crop network of the newest hard-negative check '
          '(`CROP_WEIGHTS`) goes into run 3\'s model (`SCAN_MODEL`) and is frozen; every training and validation scan is '
          'scanned once and its 16 most suspicious places are cached (and saved, so a rerun reuses them); then the coarse '
          'branch, the transformer and the heads train on those places with run 3\'s objective, schedule and checkpoint '
