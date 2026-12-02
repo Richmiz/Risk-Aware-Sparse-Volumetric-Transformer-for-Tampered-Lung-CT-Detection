@@ -54,6 +54,10 @@ and the ResNet on a 192^3 view, on run 3's patients, batches, schedule and check
 patients). `BASELINES = []` is the default: Run all trains nothing and needs no GPU; it compares the
 finished baselines again with the crop network alone and run 4's paired differences, so that table
 is saved in Drive. The frozen test plan is in docs/protocol_decisions.md; the test run is not built.
+
+1 Dec 2026 (later): the test run is built and is the default (`RUN = "test"`, section 12). On a CPU
+runtime it downloads the publisher's test patients into a store of their own and verifies them; on a
+GPU runtime the frozen models score every test scan once. Section 16 shows where the test set stands.
 """
 
 from copy import deepcopy
@@ -144,26 +148,21 @@ def training_notebook():
         cell('markdown',
         '# RSVT — M3Dsynth Training and Results (coarse-to-fine)\n\n'
         'This notebook prepares the **M3Dsynth** dataset (manipulated LIDC-IDRI lung CT: nodule removal and insertion by '
-        'CycleGAN, pix2pix and diffusion generators), checks it, trains the coarse-to-fine RSVT and shows its results.\n\n'
+        'CycleGAN, pix2pix and diffusion generators), checks it, trains the coarse-to-fine RSVT and shows its results; '
+        'with `RUN = "test"` (the default) it runs the frozen test.\n\n'
         '**Just Run all; the defaults are ready.** Each run decides what to do from what is already saved in Drive:\n\n'
         '1. **First, on a CPU runtime** (cheapest): it downloads and verifies the dataset, runs the data checks and stops '
         'before training. This takes hours; keep the tab open.\n'
-        '2. **Then on a GPU runtime** (Runtime → Change runtime type → L4): it opens the saved dataset (read back in full '
-        'once; later runs skip that unless `RECHECK_DATASET = True`), reuses the checks and then does what `RUN` says. '
-        'The default, `RUN = "baselines"` with `BASELINES = []`, trains nothing: it compares the finished dense '
-        'baselines (3D ResNet-50 and 3D ViT reading the whole scan) with runs 3 and 4 and the crop network alone, '
-        'including run 4\'s paired differences on the same patients, and saves that table (minutes; no GPU needed). '
-        'Listing names in `BASELINES` trains those models (roughly 1½–2 hours for all three). '
-        '`RUN = "place_training"` (run 4) freezes the crop network of the '
-        'newest hard-negative check (`CROP_WEIGHTS`), lets it pick the 16 most suspicious places in every training and '
-        'validation scan once, and trains the rest of the model on them. `RUN = "hard_negative_check"` fine-tunes only '
-        'the crop network on the crops it wrongly flags in unedited training scans, then scans every validation scan '
-        'before and after. `RUN = "scan_check"` only scans the validation scans and lets the crop network '
-        'choose the crops its scan classifier reads (about 25 minutes, no training). `RUN = "train"` '
-        'trains the model, its crop network starting from the weights of the latest passed crop pretraining check '
-        '(`FINE_INIT = "auto"`); `RUN = "pretrain_check"` repeats that check (roughly 1½ hours, no training) and '
-        '`RUN = "crop_check"` the crop learning check of 26 November.\n'
-        '3. **After a disconnect**, Run all again with `RUN = "train"`: it continues the unfinished training run with the '
+        '2. **The test run** (`RUN = "test"`; its plan was frozen on 1 Dec 2026). On a CPU runtime it downloads the '
+        'publisher\'s 150 test patients into a store of their own (one more pass over the three author archives, about '
+        '474 GB streamed, several hours) and verifies them; nothing is scored. Then on a GPU runtime (Runtime → Change '
+        'runtime type → L4) the frozen models score every test scan once (about 1–1½ hours). Once test scores exist, '
+        'every later run shows them and never scores again.\n'
+        '3. **Other runs need a GPU runtime**: `RUN = "baselines"` compares the dense baselines (or trains those named '
+        'in `BASELINES`), `"place_training"` is run 4, `"train"` trains the model, and `"hard_negative_check"`, '
+        '`"scan_check"`, `"pretrain_check"` and `"crop_check"` repeat the earlier checks (section 12). The saved dataset '
+        'is read back in full once; later runs skip that unless `RECHECK_DATASET = True`.\n'
+        '4. **After a disconnect**, Run all again with `RUN = "train"`: it continues the unfinished training run with the '
         'code it started with.\n\n'
         'When a run finishes and every saved file has been read back, the last cell waits for Google Drive to finish '
         'uploading and then releases the runtime so it stops using compute units; the outputs stay visible.\n\n'
@@ -175,12 +174,12 @@ def training_notebook():
         'A dropped connection reconnects at the same byte; if the runtime restarts, finished archives and samples are kept '
         'and only the current archive is read again.\n\n'
         'Licences: M3Dsynth (GRIP-UNINA, non-profit research use with attribution) and LIDC-IDRI (TCIA, CC BY 3.0). '
-        'Test patients are not downloaded or opened here.\n', 'introduction')]
+        'Test patients are downloaded and scored only with `RUN = "test"`, into their own store.\n', 'introduction')]
     sections=[
         ('settings','1. Choose the run settings',
          'Why: everything you might change is here, and the defaults are ready to run. The notebook prepares data and '
-         'checks it according to what is saved and whether a GPU is present; on a GPU, `RUN` chooses between a check '
-         'before training (section 12, no training) and training (section 13). With `RUN = "train"`, '
+         'checks it according to what is saved and whether a GPU is present; `RUN` chooses the test run, a check or '
+         'comparison (section 12) or training (section 13). With `RUN = "train"`, '
          '`RESUME_SESSION = "auto"` continues the latest unfinished training run; changing any setting below needs a new '
          'run, so then set `RESUME_SESSION = ""`. `CODE_REF` chooses the code for a new run (a branch, tag or commit). '
          '`LIDC_ROOT` may point to an existing LIDC-IDRI download in Drive (NBIA folder layout). '
@@ -196,7 +195,7 @@ def training_notebook():
          'and compares the finished ones again.',
          'PROJECT = "/content/drive/MyDrive/Research/LUNG-CT-SCAN"\n'
          f'REPOSITORY = "{REPOSITORY}"\n'
-         'RUN = "baselines"          # dense baselines; or "place_training" (run 4), "train", or a check\n'
+         'RUN = "test"               # frozen test run (CPU: test data; GPU: score once); or "baselines", "train", a check\n'
          'BASELINES = []             # RUN = "baselines": models to train; [] = compare the finished ones again\n'
          'SCAN_MODEL = "auto"        # run 4 and checks: the trained run they use; "auto" = newest with a selected model\n'
          'CROP_WEIGHTS = "auto"      # run 4: crop network of the newest hard-negative check of that run\n'
@@ -267,29 +266,22 @@ def training_notebook():
          'Why: see parameters and compute. The 96³ view gives anatomy context and a router chooses K native-resolution crops; '
          'evidence is read only there. The table compares this with running the same encoder over the whole native volume.',
          'if session.has_store():\n    parameter_count = session.show_model()\n'),
-        ('crop_check','12. Baselines, run 4, or a check, as RUN says',
-         'Why: run 4 (30 Nov 2026) reached validation AUROC 0.76 for removal and 0.74 for insertion, and the dense '
-         'baselines trained on the same patients (30 Nov) reached at best 0.63 and 0.59. With `RUN = "baselines"` and '
-         '`BASELINES = []` (the default) nothing is trained and no GPU is needed: this shows one table of run 3, run 4, '
-         'the crop network alone (its largest crop score, without the transformer) and each finished baseline, with '
-         'removal and insertion AUROC, 95% intervals, compute per scan and AUROC by generator, then run 4\'s paired '
-         'differences against each of them on the same validation patients, and saves it to Drive. Listing names in '
-         '`BASELINES` trains those baselines first: a 3D ResNet-50 and a 3D ViT on the 96³ whole-scan view and the '
-         'ResNet on a 192³ view, with run 3\'s patients, batches, learning-rate schedule, early stopping and checkpoint '
-         'rule and a standard loss; each model is saved when it finishes (roughly 1½–2 hours on an L4 for all three). '
-         'The test set stays closed: its frozen plan is in docs/protocol_decisions.md (1 Dec 2026). '
-         'Background to the other options: run 3 (27 Nov 2026) scored 0.93 for removal and 0.87 for insertion with the edit\'s crop '
-         'added, but its router found the edit in only 55% and 35% of scans (0.66 and 0.55 as it ran). The scan check '
-         '(30 Nov) let the crop network choose the places instead; the hard-negative check then trained it on its own '
-         'false alarms, after which run 3\'s scan classifier, not retrained, scored 0.73 and 0.74 on its top 16 places. '
-         'With `RUN = "place_training"` this is run 4: the crop network of the newest hard-negative check '
-         '(`CROP_WEIGHTS`) goes into run 3\'s model (`SCAN_MODEL`) and is frozen; every training and validation scan is '
-         'scanned once and its 16 most suspicious places are cached (and saved, so a rerun reuses them); then the coarse '
-         'branch, the transformer and the heads train on those places with run 3\'s objective, schedule and checkpoint '
-         'rule, starting from run 3\'s weights. The epoch table updates as it trains; the result shows removal and '
-         'insertion AUROC with intervals before and after, per generator, and against run 3 as it ran. Roughly 1–1½ hours '
-         'on an L4. `RUN = "hard_negative_check"` and `"scan_check"` repeat those checks; `"pretrain_check"` and '
-         '`"crop_check"` the checks of 27 and 26 Nov; with `RUN = "train"` nothing runs here. No test data is opened.',
+        ('crop_check','12. The test run, or baselines, run 4 or a check, as RUN says',
+         'Why: run 4 reached validation AUROC 0.76 for removal and 0.74 for insertion, ahead of the dense baselines on '
+         'the same patients (best 0.63 and 0.59), so the models are frozen and the test plan was written before any test '
+         'patient was acquired (docs/protocol_decisions.md, 1 Dec 2026). With `RUN = "test"` (the default) this shows '
+         'the test data plan, then builds the test store from the publisher\'s test patients (first run; a CPU runtime is '
+         'enough) or reads it back, and on a CPU runtime stops there. On a GPU it checks every frozen file against its '
+         'checksum; every model then scores the validation scans of 10 patients again and must give its saved scores, '
+         'or nothing on the test set is opened. Then run 4, the crop network alone, the three dense baselines and run 3 '
+         '(reference) score every test scan once, and the scores are saved before anything is computed from them. '
+         'Expected output: test AUROC with 95% intervals by patient; the plan\'s paired comparisons (primary: removal, '
+         'run 4 minus `resnet3d_192`; key secondary: run 4 minus the crop network alone); AUROC by generator; recall at '
+         'thresholds fixed on validation; compute and seconds per scan. If test scores exist, it shows them and scores '
+         'nothing. Other values: `"baselines"` (`BASELINES = []` compares the finished baselines again; names train '
+         'them), `"place_training"` (run 4: the hard-negative crop network picks 16 places per scan and the rest of the '
+         'model trains on them), `"hard_negative_check"`, `"scan_check"`, `"pretrain_check"`, `"crop_check"`; with '
+         '`RUN = "train"` nothing runs here.',
          'check = session.run_check() if session.has_store() else None\n'),
         ('training','13. Train and watch the epoch results',
          'Why: learn from training volumes and monitor validation volumes. On a GPU runtime with `RUN = "train"` this '
@@ -314,9 +306,10 @@ def training_notebook():
          'and overlap with the changed voxels, then how those labels compare with the author mask. Operating points are '
          'exploratory.',
          'selected_model_results = session.show_results()\n'),
-        ('test','16. Understand the held-out test set',
-         'Why: keep an independent final check. Test patients are not acquired or opened by this notebook.',
-         'session.show_test_status()\n'),
+        ('test','16. Where the held-out test set stands',
+         'Why: the test set is an independent final check, scored once. This shows whether its separate store exists, '
+         'whether and in which run it was scored, and how many test scans this session scored.',
+         'test_status = session.show_test_status()\n'),
         ('saved','17. Verify that the results are saved',
          'Why: confirm storage by reading every saved file back against its checksum through the Drive connection. Google '
          'Drive uploads those files in the background; section 18 waits for that to finish. Expected output: **Saved and '

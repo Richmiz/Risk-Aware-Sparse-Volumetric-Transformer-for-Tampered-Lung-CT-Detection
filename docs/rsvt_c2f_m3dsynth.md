@@ -693,11 +693,59 @@ Run 4's paired difference on the same 100 validation patients (2,000 draws, seed
 * Validation reuse: run 4's design was shaped by several looks at these scans, each
   baseline by one, so the lead is optimistic. The frozen test plan decides the claim.
 
+## Test run (built 1 December 2026, not run yet)
+
+`rsvt.experiments.m3d_test_run`, `RUN = "test"` in the notebook (the default since
+1 Dec), carries out the frozen test plan of 1 Dec (protocol decisions). It adds only
+checks and details the plan left open, listed under "Test run implementation" there.
+
+1. **Test data, on a CPU runtime.** Every publisher test patient (150), the three
+   generators, both operations and their LIDC-IDRI series go into a store of their own
+   (`datasets/m3dsynth_test_store` in project Drive), acquired by the same code under
+   the training store's box rule: series from TCIA, one more pass over the three
+   author archives (about 474 GB streamed), every edited slice compared with its real
+   slice, boxes and masks checked, checksums read back. Ineligible samples are counted
+   by reason and not replaced. Nothing is scored on a CPU.
+2. **Run once.** If test scores exist in any run (`c2f_*/test/test_scores.json`),
+   nothing is scored again; later sessions show the saved report. A run that stops
+   before scores are written may be repeated unchanged; every attempt is recorded with
+   its code commit, and the report lists them.
+3. **Frozen files.** Every weight file must match the plan's SHA-256; the validation
+   predictions that fix the thresholds must match their runs' receipts of 30 Nov (run
+   3's, which has no receipt, the checksum read from Drive on 1 Dec). Run 4 must hold
+   the frozen crop network tensor for tensor; run 4 and the baselines must come from
+   run 3's configuration. The test store must hold every test patient and nothing
+   else, and share no patient with the training store.
+4. **Reproduction before the test.** Every model scores the validation scans of 10
+   validation patients again and must give its saved validation scores within 1e-3;
+   otherwise the run stops before any test scan is opened.
+5. **Scoring, by the validation code paths.** Run 4: the crop network scans each test
+   scan (48 mm crops half a crop apart, the body test on the scan's own coarse view)
+   and the scan classifier reads its top 16 distinct places. The crop network alone:
+   the largest crop logit of the same scan. The dense baselines: their whole-scan views
+   and one forward pass. Run 3 (reference): its router's 16 crops. The scores are
+   written and read back before anything is computed from them.
+6. **Report, from the saved scores alone.** AUROC per model and operation with 95%
+   intervals that resample test patients; the primary comparison (removal, run 4 minus
+   `resnet3d_192`), the key secondary ones (run 4 minus the crop network alone, removal
+   then insertion) and the secondary one (insertion, run 4 minus `vit3d_96`) as paired
+   bootstraps (2,000 draws, seed 13) with the plan's wording; AUROC by generator; recall
+   at the thresholds that flagged 5% and 10% of each model's validation authentic scans,
+   with the observed test false-positive rate; multiply-accumulates per scan (median)
+   and wall time per scan for the whole pipeline (median of 20 authentic test scans
+   after a warm-up scan).
+
+Expected time: several hours on a CPU runtime for the test data (as for the training
+store), then about 1–1½ hours on an L4.
+
 ## Running it
 
-Open `notebooks/01_RSVT_TRAINING.ipynb` in Colab from GitHub and use Run all. On a
-GPU, `RUN` chooses what the run does: `"baselines"` (the default since the late evening
-of 30 Nov) trains the dense baselines that `BASELINES` lists and compares them with runs 3
+Open `notebooks/01_RSVT_TRAINING.ipynb` in Colab from GitHub and use Run all.
+`RUN = "test"` (the default since 1 Dec) runs the frozen test in section 12: on a CPU
+runtime it builds and verifies the test store, on a GPU it scores the test set once, and
+once scores exist it only shows them. Otherwise, on a
+GPU, `RUN` chooses what the run does: `"baselines"` (the default from the late evening
+of 30 Nov to 1 Dec) trains the dense baselines that `BASELINES` lists and compares them with runs 3
 and 4 and the crop network alone, in section 12 (with `BASELINES = []`, the default since
 1 Dec, it trains nothing and also runs on a CPU runtime); `"place_training"` (run 4) trains the rest of the model on the
 cached places of the crop network that `CROP_WEIGHTS` names, in section 12; `"hard_negative_check"` and `"scan_check"`
@@ -726,7 +774,10 @@ time, run 3 spent about 70 minutes on it). Section 9 runs the data
 checks once per store (saved beside it) and holds training back if most samples
 failed archive verification or whole-scan statistics separate the classes.
 Sections 12 and 13 run only on a GPU; on a CPU runtime they stop with a message, so
-the cheap first run prepares and checks the data and a later GPU run does the rest.
+the cheap first run prepares and checks the data and a later GPU run does the rest
+(`RUN = "test"` builds its test store on either runtime and scores only on a GPU).
+Section 16 shows where the test set stands: test store acquired or not, scored once or
+not, and how many test scans the session scored.
 Section 17 reads every saved file back through the Drive mount, which serves the
 runtime's local copies while Drive uploads them in the background. Section 18 therefore
 waits for every pending upload (`google.colab.drive.flush_and_unmount`) before it
@@ -737,7 +788,8 @@ runtime is kept.
 ## Limits
 
 * Exploratory engineering pilot: hyperparameters are starting values, operating
-  thresholds come from the same validation authentic volumes, no test evaluation.
+  thresholds come from the same validation authentic volumes; the test run is built
+  but has not been run.
 * CT-GAN also derives from LIDC-IDRI and its source identities are unresolved, so
   CT-GAN is not an independent external test until identities are reconciled.
 * The real-series conversion is a re-implementation; archive verification marks

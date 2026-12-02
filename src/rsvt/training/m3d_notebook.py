@@ -30,11 +30,14 @@ from rsvt.training import coarse_to_fine as trainer
 from rsvt.training.notebook import table_html, write_profile
 
 STORE_RELATIVE = "datasets/m3dsynth_store"
+# The publisher's test patients live in a store of their own, built only by RUN = "test" (1 Dec 2026).
+TEST_STORE_RELATIVE = "datasets/m3dsynth_test_store"
 RUNS_RELATIVE = "outputs/rsvt_training"
 METADATA_RELATIVE = "data/raw/m3dsynth/metadata"
 UID_MAP_RELATIVE = "reports/supplementary/data_label_audit_20261111/metadata_review_v2/m3dsynth_source_groups.csv"
-# What a GPU runtime does: train the model, or run one of the checks (no training).
-RUNS = ("train", "crop_check", "pretrain_check", "scan_check", "hard_negative_check", "place_training", "baselines")
+# What a GPU runtime does: train the model, run one of the checks (no training), or the frozen test run.
+RUNS = ("train", "crop_check", "pretrain_check", "scan_check", "hard_negative_check", "place_training", "baselines",
+        "test")
 
 
 class M3DNotebookSession:
@@ -42,10 +45,14 @@ class M3DNotebookSession:
                  patients_train=200, patients_validation=100, generators=("cycle", "pix2pix", "diffusion"),
                  resume_session="", configuration=None, store_root=None, cache_root=None, work_root=None,
                  lidc_root=None, metadata_dir=None, enforce_drive=True, display_enabled=True, code_commit=None, run="train",
-                 recheck_dataset=True, fine_init="", scan_model="auto", crop_weights="auto", baselines=None):
+                 recheck_dataset=True, fine_init="", scan_model="auto", crop_weights="auto", baselines=None,
+                 test_store_root=None, test_cache_root=None):
         if run not in RUNS:
             raise ValueError("RUN must be one of: " + ", ".join(f'"{r}"' for r in RUNS))
-        self.run = run
+        self.run, self.code_commit = run, code_commit
+        # Test scans scored by a model in this session (only RUN = "test" scores any, once for the whole project),
+        # and the test report this session produced or showed.
+        self.test_opened, self.test_report = 0, None
         # RUN = "scan_check" / "hard_negative_check" / "place_training": the training run whose selected model is
         # used ("auto" = the newest that saved one). "place_training" also takes the crop network of a hard-negative
         # check of that run ("auto" = the newest).
@@ -74,6 +81,8 @@ class M3DNotebookSession:
         self.work_root = Path(work_root) if work_root else self.cache_root
         self.metadata_dir = Path(metadata_dir) if metadata_dir else self.code_root / METADATA_RELATIVE
         self.lidc_root = Path(lidc_root) if lidc_root else None
+        self.test_store_root = Path(test_store_root) if test_store_root else self.project / TEST_STORE_RELATIVE
+        self.test_cache_root = Path(test_cache_root) if test_cache_root else Path("/content/m3dsynth_test_local")
         parent = self.project / RUNS_RELATIVE
         self.root = (Path(resume_session).resolve() if resume_session else
                      parent / ("c2f_" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")))
@@ -101,7 +110,8 @@ class M3DNotebookSession:
         self._save_json("notebook_session.json", {"binding": binding, "store": str(self.store_root),
                                                   "code_commit": code_commit, "run": run, "fine_init": self.fine_init,
                                                   "created_utc": datetime.now(timezone.utc).isoformat(),
-                                                  "test_status": "not_acquired_reserved_for_final_evaluation"})
+                                                  "test_status": "frozen_test_run" if run == "test" else
+                                                  "not_acquired_reserved_for_final_evaluation"})
         if metadata_dir is None:
             # A GitHub checkout has no author tables: fetch them at the pinned commit (checksum-verified).
             self.metadata_report = store_mod.fetch_metadata(self.metadata_dir)
@@ -115,8 +125,18 @@ class M3DNotebookSession:
                                            "validation": acquisition["patients_validation"],
                                            "test": acquisition["patients_test"]},
             generators=self.config["data"]["generators"], seed=acquisition["seed"])
+        # RUN = "test": every publisher test patient and no other, with the same generators, seed and box rule.
+        self.test_selection = store_mod.select_subset(
+            self.meta, patients_per_split={"train": 0, "validation": 0, "test": None},
+            generators=self.config["data"]["generators"], seed=acquisition["seed"]) if run == "test" else None
 
     # ------------------------------------------------------------------ helpers
+    def _data(self, test):
+        """Store folder, local folder, selection and record-name prefix of the training store or the test store."""
+        if test:
+            return self.test_store_root, self.test_cache_root, self.test_selection, "test_"
+        return self.store_root, self.work_root, self.selection, ""
+
     def _find_fine_init(self, setting, parent, resume_session):
         """The crop pretraining check a training run starts its crop network from, or None for random weights.
 
@@ -222,14 +242,16 @@ class M3DNotebookSession:
                                            "metadata_sha256": self.meta["sha256"]})
         return estimate
 
-    def store_status(self):
+    def store_status(self, test=False):
         """Does the verified store cover the current selection? Reads the manifest only (no images)."""
-        path = self.store_root / "manifest.json"
+        store_root, _, selection, _ = self._data(test)
+        path = store_root / "manifest.json"
         if not path.exists():
-            return {"exists": False, "complete": False, "reason": "no dataset store yet", "missing_series": []}
+            return {"exists": False, "complete": False, "reason": "no test store yet" if test else "no dataset store yet",
+                    "missing_series": []}
         manifest = json.loads(path.read_text(encoding="utf-8"))
         stored = manifest.get("selection", {})
-        same = all(stored.get(key) == self.selection[key] for key in ("counts", "generators", "seed"))
+        same = all(stored.get(key) == selection[key] for key in ("counts", "generators", "seed"))
         rule_matches = manifest.get("box_rules") == [self.box_rule()]
         # Samples absent from an author archive stay excluded for good; only missing LIDC series are worth fetching again.
         missing = sorted(e["series_key"] for e in manifest.get("excluded", []) if "volume_id" not in e)
@@ -243,19 +265,20 @@ class M3DNotebookSession:
         acquisition = self.config["acquisition"]
         return store_mod.box_rule(acquisition["half_box_mm"], acquisition.get("cube_half_mm", 0.))
 
-    def check_storage(self, *, stop=True, margin_gb=2.):
+    def check_storage(self, *, stop=True, margin_gb=2., test=False):
         """Compare free Drive and runtime-disk space with what the download still needs."""
-        estimate = store_mod.storage_estimate(self.selection)
+        store_root, work_root, selection, prefix = self._data(test)
+        estimate = store_mod.storage_estimate(selection)
         # Only what is still missing: LIDC scans without a file and samples without a box under the current folder.
         def missing(folder, names):
-            return sum(not (self.store_root / folder / (name + ".npz")).exists() for name in names)
-        scans = missing("real", [s["series_key"] for s in self.selection["series"]])
-        boxes = sum(missing(f"{store_mod.BOX_FOLDER}/{g}", [s["img_id"] for s in self.selection["samples"] if s["variant"] == g])
-                    for g in self.selection["generators"])
-        left = store_mod.storage_estimate({**self.selection, "series": [None] * scans, "samples": [None] * boxes})
+            return sum(not (store_root / folder / (name + ".npz")).exists() for name in names)
+        scans = missing("real", [s["series_key"] for s in selection["series"]])
+        boxes = sum(missing(f"{store_mod.BOX_FOLDER}/{g}", [s["img_id"] for s in selection["samples"] if s["variant"] == g])
+                    for g in selection["generators"])
+        left = store_mod.storage_estimate({**selection, "series": [None] * scans, "samples": [None] * boxes})
         needs = {"Google Drive": (self.project, left["estimated_drive_gb"] * 1.0737 + margin_gb),
                  # uncompressed series (~80 MB each) stay on the runtime disk while the archives stream
-                 "runtime disk": (self.cache_root, estimate["real_series"] * .08 + margin_gb)}
+                 "runtime disk": (work_root, estimate["real_series"] * .08 + margin_gb)}
         locations, problems = {}, []
         for name, (path, needed) in needs.items():
             probe = Path(path)
@@ -270,71 +293,76 @@ class M3DNotebookSession:
         reported = locations["Google Drive"]["total_gb"] != locations["runtime disk"]["total_gb"]
         locations["Google Drive"]["quota_reported"] = reported
         report = {"locations": locations, "problems": problems}
-        self._save_json("storage_check.json", report)
+        self._save_json(prefix + "storage_check.json", report)
         if stop and problems:
             raise RuntimeError("Not enough space, so nothing was downloaded. " + "; ".join(problems)
-                               + ". Free space in Google Drive or lower PATIENTS_TRAIN / PATIENTS_VALIDATION.")
+                               + (". Free space in Google Drive." if test else
+                                  ". Free space in Google Drive or lower PATIENTS_TRAIN / PATIENTS_VALIDATION."))
         return report
 
     def prepare_data(self, *, download="auto", generators=None, tcia_base=store_mod.TCIA_BASE,
-                     archive_sources=None, extracted_root=None):
-        """Acquire (resumably) and verify the store.
+                     archive_sources=None, extracted_root=None, test=False):
+        """Acquire (resumably) and verify the store (`test=True`: the separate test store, with the same code and rules).
 
         `download="auto"` downloads only when the store does not yet cover the selection;
         otherwise the saved store is read back against its checksums.
         """
-        manifest_path = self.store_root / "manifest.json"
+        store_root, work_root, selection, prefix = self._data(test)
+        name = "Test store" if test else "Dataset store"
+        manifest_path = store_root / "manifest.json"
         if download == "auto":
-            status = self.store_status()
+            status = self.store_status(test)
             download = not status["complete"]
-            self._html(f"<p><b>Dataset store:</b> {escape(status['reason'])}"
+            self._html(f"<p><b>{name}:</b> {escape(status['reason'])}"
                        f"{' — downloading what is missing.' if download else ' — verifying the saved files.'}</p>")
         if not download:
             if manifest_path.exists():
-                earlier = None if self.recheck_dataset else self._earlier_full_check()
+                earlier = None if self.recheck_dataset else self._earlier_full_check(test)
                 if earlier:
-                    return self._reuse_dataset_check(earlier)
-                self._html("<p><b>Existing verified store found.</b> Reading it back against its checksums"
-                           f"{'' if self.recheck_dataset else ' (no earlier run read this store back in full)'}.</p>")
-                return self.verify_dataset()
+                    return self._reuse_dataset_check(earlier, test)
+                self._html(f"<p><b>Existing verified {'test ' if test else ''}store found.</b> Reading it back against its "
+                           f"checksums{'' if self.recheck_dataset else ' (no earlier run read this store back in full)'}.</p>")
+                return self.verify_dataset(test)
             self._html("<p><b>No M3Dsynth store yet.</b> Nothing was downloaded.</p>")
             return None
-        self.check_storage()
+        self.check_storage(test=test)
         if self.display_enabled:
             from IPython.display import HTML, display
-            self._handles["status"] = display(HTML("<p>Preparing M3Dsynth…</p>"), display_id=True)
-        report = self._progress_printer("[data]")
+            self._handles["status"] = display(HTML(f"<p>Preparing the M3Dsynth {'test ' if test else ''}store…</p>"),
+                                              display_id=True)
+        report = self._progress_printer("[test data]" if test else "[data]")
         build = coarse_builder()
         real_meta, failures = {}, []
-        for i, item in enumerate(self.selection["series"], 1):
+        for i, item in enumerate(selection["series"], 1):
             try:
                 real_meta[item["series_key"]] = store_mod.acquire_real_series(
-                    item, self.store_root, self.work_root, lidc_root=self.lidc_root, base=tcia_base, coarse_builder=build)
+                    item, store_root, work_root, lidc_root=self.lidc_root, base=tcia_base, coarse_builder=build)
             except Exception as exc:  # one bad series must not abort the rest; it is reported and excluded
-                self._stop_if_drive_lost(exc, f"after {i - 1} of {len(self.selection['series'])} LIDC scans")
+                self._stop_if_drive_lost(exc, f"after {i - 1} of {len(selection['series'])} LIDC scans")
                 failures.append({"series_key": item["series_key"], "reason": str(exc)})
-            report({"stage": "real_series", "done": i, "of": len(self.selection["series"]), "failed": len(failures)})
-        write_json(self.store_root / "real_acquisition_failures.json", failures)
-        if len(failures) > .05 * len(self.selection["series"]):  # the archives take hours and depend on these scans
+            report({"stage": "real_series", "done": i, "of": len(selection["series"]), "failed": len(failures)})
+        write_json(store_root / "real_acquisition_failures.json", failures)
+        if len(failures) > .05 * len(selection["series"]):  # the archives take hours and depend on these scans
             reasons = Counter(f["reason"][:120] for f in failures).most_common(3)
-            raise RuntimeError(f"{len(failures)} of {len(self.selection['series'])} LIDC scans failed, so the archives were "
+            raise RuntimeError(f"{len(failures)} of {len(selection['series'])} LIDC scans failed, so the archives were "
                                "not streamed. Most common reasons: " + "; ".join(f"{n}x {text}" for text, n in reasons))
-        available = [s for s in self.selection["samples"] if s["series_key"] in real_meta]
+        available = [s for s in selection["samples"] if s["series_key"] in real_meta]
         streams = {}
-        for generator in generators or self.selection["generators"]:
+        for generator in generators or selection["generators"]:
             source = (archive_sources or {}).get(generator)
             try:
                 streams[generator] = store_mod.stream_generator(
-                    generator, available, real_meta, self.store_root, self.work_root, source=source,
+                    generator, available, real_meta, store_root, work_root, source=source,
                     extracted_root=extracted_root, half_mm=self.config["acquisition"]["half_box_mm"],
                     cube_half_mm=self.config["acquisition"].get("cube_half_mm", 0.), progress=report)
             except OSError as exc:
                 self._stop_if_drive_lost(exc, f"while streaming {generator}")
                 raise
-        manifest = store_mod.build_manifest(self.store_root, self.selection, self.meta)
-        self._save_json("acquisition_report.json", {"real_series_ok": len(real_meta), "real_series_failed": failures,
-                                                    "streams": streams, "manifest_counts": manifest["counts"]})
-        return self.verify_dataset()
+        manifest = store_mod.build_manifest(store_root, selection, self.meta)
+        self._save_json(prefix + "acquisition_report.json", {"real_series_ok": len(real_meta),
+                                                             "real_series_failed": failures, "streams": streams,
+                                                             "manifest_counts": manifest["counts"]})
+        return self.verify_dataset(test)
 
     def _stop_if_drive_lost(self, exc, when):
         """A dead Drive mount fails every later read too; stop now instead of blaming the data."""
@@ -350,46 +378,52 @@ class M3DNotebookSession:
             raise RuntimeError(f"Google Drive disconnected {when}. Nothing is wrong with the data and finished samples are kept. "
                                "Use Runtime > Disconnect and delete runtime, reconnect, and Run all.") from exc
 
-    def verify_dataset(self):
-        manifest = json.loads((self.store_root / "manifest.json").read_text(encoding="utf-8"))
-        check = store_mod.verify_store(self.store_root, manifest)
-        self._save_json("dataset_verification.json", {"manifest_sha256": sha256_path(self.store_root / "manifest.json"),
-                                                      "full_readback": True, **check, "counts": manifest["counts"]})
+    def verify_dataset(self, test=False):
+        store_root, _, _, prefix = self._data(test)
+        manifest = json.loads((store_root / "manifest.json").read_text(encoding="utf-8"))
+        check = store_mod.verify_store(store_root, manifest)
+        self._save_json(prefix + "dataset_verification.json", {
+            "manifest_sha256": sha256_path(store_root / "manifest.json"), "store_root": str(store_root),
+            "full_readback": True, **check, "counts": manifest["counts"]})
         if not check["ok"]:
             raise OSError("Store readback failed for: " + ", ".join(check["failures"][:10]))
         return manifest
 
-    def _earlier_full_check(self):
+    def _earlier_full_check(self, test=False):
         """The latest other run that read this same store back in full without failures, or None.
 
         Same store folder and the same manifest checksum; records that themselves skipped the
         read-back never count, so every skip points at a real full read-back.
         """
-        digest = sha256_path(self.store_root / "manifest.json")
-        for path in sorted(self.root.parent.glob("c2f_*/dataset_verification.json"), reverse=True):
+        store_root, _, _, prefix = self._data(test)
+        digest = sha256_path(store_root / "manifest.json")
+        for path in sorted(self.root.parent.glob(f"c2f_*/{prefix}dataset_verification.json"), reverse=True):
             if path.parent == self.root:
                 continue
             try:
                 record = json.loads(path.read_text(encoding="utf-8"))
-                store = json.loads((path.parent / "notebook_session.json").read_text(encoding="utf-8")).get("store")
+                store = record.get("store_root") or json.loads(
+                    (path.parent / "notebook_session.json").read_text(encoding="utf-8")).get("store")
             except (OSError, ValueError):
                 continue
-            if (store == str(self.store_root) and record.get("manifest_sha256") == digest
+            if (store == str(store_root) and record.get("manifest_sha256") == digest
                     and record.get("full_readback", True) and record.get("ok") is True
                     and not record.get("failures") and record.get("files_checked")):
                 return {"run": path.parent.name, "record_sha256": sha256_path(path), "files_checked": record["files_checked"]}
         return None
 
-    def _reuse_dataset_check(self, earlier):
+    def _reuse_dataset_check(self, earlier, test=False):
         """RECHECK_DATASET = False: rely on the earlier full read-back and on the per-file checks at load time."""
-        manifest_path = self.store_root / "manifest.json"
+        store_root, _, _, prefix = self._data(test)
+        manifest_path = store_root / "manifest.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        self._html(f"<p><b>Existing verified store found.</b> Not reading it all back again (RECHECK_DATASET = False): "
-                   f"run {escape(earlier['run'])} read all {earlier['files_checked']} files back against this same "
-                   "manifest. Every file this run opens is still checked against its checksum when it is loaded.</p>")
-        self._save_json("dataset_verification.json", {
-            "manifest_sha256": sha256_path(manifest_path), "full_readback": False, "files_checked": 0,
-            "reused_full_readback": earlier,
+        self._html(f"<p><b>Existing verified {'test ' if test else ''}store found.</b> Not reading it all back again "
+                   f"(RECHECK_DATASET = False): run {escape(earlier['run'])} read all {earlier['files_checked']} files "
+                   "back against this same manifest. Every file this run opens is still checked against its checksum "
+                   "when it is loaded.</p>")
+        self._save_json(prefix + "dataset_verification.json", {
+            "manifest_sha256": sha256_path(manifest_path), "store_root": str(store_root), "full_readback": False,
+            "files_checked": 0, "reused_full_readback": earlier,
             "per_file_check": "each file this run opens is compared with its manifest checksum when it is loaded",
             "counts": manifest["counts"]})
         return manifest
@@ -410,7 +444,7 @@ class M3DNotebookSession:
         for split in ("train", "validation", "test"):
             volumes = [v for v in store.manifest["volumes"] if v["split"] == split]
             if not volumes:
-                rows.append([split, 0, 0, "—", "—", "Not acquired (reserved)" if split == "test" else "—"])
+                rows.append([split, 0, 0, "—", "—", "Not in this store (separate test store)" if split == "test" else "—"])
                 continue
             manipulated = Counter(f"{v['generator']}/{v['operation']}" for v in volumes if v["kind"] == "manipulated" and v["eligible"])
             rows.append([split, sum(v["kind"] == "authentic" for v in volumes), sum(manipulated.values()),
@@ -642,6 +676,8 @@ class M3DNotebookSession:
             return self.run_place_training(**settings)
         if self.run == "baselines":
             return self.run_baselines(**settings)
+        if self.run == "test":
+            return self.run_test(**settings)
         self._html('<p>No check in this run (RUN = "train"); training follows in the next section.</p>')
         return None
 
@@ -1228,6 +1264,162 @@ class M3DNotebookSession:
         plt.close(figure)
         return rows
 
+    # ------------------------------------------------------------------ the frozen test run
+    def plan_test_data(self):
+        """What the test store needs: patients, scans, archive passes and space (nothing is downloaded here)."""
+        estimate = store_mod.storage_estimate(self.test_selection)
+        counts = self.test_selection["counts"]
+        status = self.store_status(test=True)
+        rows = [("Publisher test patients", counts["patients"].get("test", 0)),
+                ("LIDC-IDRI real series", estimate["real_series"]), ("Edited samples", estimate["manipulated_samples"]),
+                ("Generators", ", ".join(self.test_selection["generators"])),
+                ("Archive pass (the whole archives stream again)",
+                 ", ".join(f"{g}: {s} GB" for g, s in estimate["archive_stream_gb"].items())
+                 + f" (total {estimate['archive_stream_total_gb']} GB)"),
+                ("Estimated Drive storage", f"{estimate['estimated_drive_gb']} GB in {TEST_STORE_RELATIVE}"),
+                ("Box rule", self.box_rule() + " (the training store's)"),
+                ("Test store now", "complete" if status["complete"] else status["reason"])]
+        self._html("<h3>Test data plan (separate from the training store)</h3>" + table_html(["Item", "Value"], rows))
+        self._save_json("test_data_plan.json", {"selection_counts": counts, "estimate": estimate, "store_status": status,
+                                                "metadata_sha256": self.meta["sha256"]})
+        return status
+
+    def run_test(self, *, device=None, archive_sources=None, extracted_root=None, tcia_base=store_mod.TCIA_BASE,
+                 **settings):
+        """With RUN = "test": build and verify the test store, then (on a GPU) score it once with the frozen models."""
+        if self.run != "test":
+            self._html(f'<p>Test run skipped (RUN = "{self.run}").</p>')
+            return None
+        from rsvt.experiments import m3d_test_run as test
+        parent = self.project / RUNS_RELATIVE
+        found = test.find_scores(parent)
+        if found:  # scored once already: show that result, never score again
+            return self._show_saved_test(found)
+        self.plan_test_data()
+        manifest = self.prepare_data(test=True, archive_sources=archive_sources, extracted_root=extracted_root,
+                                     tcia_base=tcia_base)
+        if manifest is None:
+            return None
+        device = device or ("cuda" if torch.cuda.is_available() else None)
+        if device is None:
+            self._html("<p><b>The test data is acquired and verified; no test scan has been scored.</b> Switch to a GPU "
+                       "runtime (Runtime → Change runtime type → L4) and Run all with RUN = \"test\": the frozen models "
+                       "then score every test scan once (about 1–1½ hours on an L4).</p>")
+            return None
+        if self.display_enabled:
+            from IPython.display import HTML, display
+            self._handles["status"] = display(HTML("<p>Checking the frozen files…</p>"), display_id=True)
+        report = test.test_run(parent, self._store(), M3DStore(self.test_store_root, self.test_cache_root),
+                               self.root / test.FOLDER, device=device, code_commit=self.code_commit,
+                               progress=self._progress_printer("[test run]"), **settings)
+        self.test_opened, self.test_report = report["test_volumes_opened"], report
+        for name in (test.ATTEMPT, test.REPRODUCTION, test.SCORES, test.REPORT):
+            self.artifacts[f"{test.FOLDER}/{name}"] = {"sha256": sha256_path(self.root / test.FOLDER / name)}
+        self.show_test_run(report)
+        return report
+
+    def _show_saved_test(self, found):
+        from rsvt.experiments import m3d_test_run as test
+        report, computed = test.saved_report(found[0])
+        if computed:  # the scoring session stopped after writing its scores: finish its report from them
+            self._save_json(f"{test.FOLDER}/{test.REPORT}", report)
+        commit = (report.get("code_commit") or "unknown")[:12]
+        self._html(f"<p><b>The test set was scored once, in run {escape(found[0].parent.parent.name)} (code {escape(commit)}"
+                   "); nothing is scored again.</b>"
+                   + (" Its report was computed now from the saved scores, since that session stopped after writing them."
+                      if computed else "")
+                   + (f" Test scores were also found in {len(found) - 1} later run(s); only the first counts."
+                      if len(found) > 1 else "") + "</p>")
+        self.test_report = report
+        self.show_test_run(report)
+        return report
+
+    def show_test_run(self, report):
+        import matplotlib.pyplot as plt
+        from rsvt.experiments import m3d_test_run as test
+        number = lambda v: "—" if v is None else f"{v:.2f}"
+        percent = lambda v: "—" if v is None else f"{100 * v:.0f}%"
+
+        def cell(entry):
+            ci = entry.get("ci95")
+            return number(entry.get("auroc")) + (f" [{ci[0]:.2f}–{ci[1]:.2f}]" if ci else "")
+        compute = report["compute"]
+        gmac = lambda v: "—" if v is None else (f"{v / 1000:.1f} TMAC" if v >= 1000 else f"{v:.1f} GMAC")
+        seconds = lambda n: number(((compute.get("seconds_per_scan") or {}).get(n) or {}).get("median"))
+        names = [n for n in test.MODEL_ORDER if n in report["models"]]
+        models = report["models"]
+        rows = [(report["labels"][n], cell(models[n]["removal"]), cell(models[n]["insertion"]),
+                 gmac(compute["gmac_per_scan_median"].get(n)), seconds(n),
+                 ", ".join(f"{g} {number(v['all'])}" for g, v in models[n]["per_generator"].items()) or "—")
+                for n in names]
+        signed = lambda c: "—" if c.get("difference") is None else (f"{c['difference']:+.2f}" + (
+            f" [{c['ci95'][0]:+.2f} to {c['ci95'][1]:+.2f}]" if c.get("ci95") else ""))
+        comparisons = [(c["role"], "Run 4 minus " + report["labels"][c["second"]], c["operation"], signed(c), c["reading"])
+                       for c in report["comparisons"]]
+        targets = sorted({k for n in names for k in models[n]["operating_points"]})
+        points = [[report["labels"][n]] + [
+            f"{percent(p.get('test_authentic_fpr'))} / {percent(p.get('removal_recall'))} / {percent(p.get('insertion_recall'))}"
+            for p in (models[n]["operating_points"].get(t, {}) for t in targets)] for n in names]
+        data = report["data"]
+        scored = data["scored"]
+        facts = [("Test patients scored (in the test store)", f"{data['patients_scored']} ({data['patients_in_store']})"),
+                 ("Scans scored: authentic / removal / insertion",
+                  f"{scored.get('authentic', 0)} / {scored.get('removal', 0)} / {scored.get('insertion', 0)}"),
+                 ("Ineligible edited samples (not replaced), by reason",
+                  f"{data['ineligible_volumes']}: " + "; ".join(f"{n}× {r}" for r, n in data["ineligible_by_reason"].items())
+                  if data["ineligible_volumes"] else "0"),
+                 ("Not acquired", "; ".join(f"{n}× {r}" for r, n in data["not_acquired"].items()) or "nothing"),
+                 ("Validation reproduction before the test", "every model matched its saved validation scores "
+                  f"(largest difference ≤ {report['reproduction']['tolerance']:g})"),
+                 ("Earlier attempts that stopped before scores were written",
+                  "; ".join(f"{a['run']} (code {(a.get('code_commit') or '?')[:12]})" for a in report["attempts"]) or "none"),
+                 ("Scored", f"in run {report['scored_in']}, code {(report.get('code_commit') or 'unknown')[:12]}, "
+                            f"{report['written_utc'][:16]} UTC, on {compute.get('device')}")]
+        self._html("<h3>Test run: the frozen models on the publisher's test patients (scored once)</h3>"
+                   + table_html(["Model", "Removal AUROC", "Insertion AUROC", "Compute per scan", "Seconds per scan",
+                                 "AUROC by generator"], rows)
+                   + "<p>Brackets are 95% intervals that resample whole test patients; 0.5 = chance. Compute and time "
+                     "cover the whole pipeline per scan (see the plan).</p>"
+                   + "<h4>The plan's comparisons (paired on the same test patients)</h4>"
+                   + table_html(["Role", "Comparison", "AUROC", "Difference [95% interval]", "Reading"], comparisons)
+                   + "<p>Interval above zero: higher; including zero: no clear difference (never “equivalent”); below "
+                     "zero: lower. Only the primary and key secondary comparisons support claims; everything else is "
+                     "descriptive. Run 3 is a reference.</p>"
+                   + "<h4>At thresholds fixed on validation</h4>"
+                   + table_html(["Model"] + [f"Flagging {100 * float(t.removeprefix('fpr_')):g}% of validation authentic "
+                                              "scans: test FPR / removal recall / insertion recall" for t in targets], points)
+                   + table_html(["Test data and checks", "Value"], facts)
+                   + f"<p><b>Result:</b> {escape(report['interpretation'])}</p>")
+        figure, axes = plt.subplots(1, 2, figsize=(13, 3.9), gridspec_kw={"width_ratios": [3, 2]})
+        for j, op in enumerate(("removal", "insertion")):
+            where = np.arange(len(names)) + (j - .5) * .38
+            values = [models[n][op]["auroc"] if models[n][op]["auroc"] is not None else np.nan for n in names]
+            axes[0].bar(where, values, .38, label=op)
+            for x, v, n in zip(where, values, names):
+                if models[n][op].get("ci95"):
+                    low, high = models[n][op]["ci95"]
+                    axes[0].errorbar(x, v, yerr=[[v - low], [high - v]], fmt="none", ecolor="black", capsize=3)
+        axes[0].set_xticks(range(len(names)), names, fontsize=8, rotation=15)
+        axes[0].axhline(.5, color="grey", linestyle=":")
+        axes[0].set(title="Test AUROC against authentic scans", ylim=(0, 1))
+        axes[0].legend(fontsize=8)
+        shown = [c for c in report["comparisons"] if c.get("difference") is not None]
+        for i, c in enumerate(shown):
+            low, high = c["ci95"] if c.get("ci95") else (c["difference"], c["difference"])
+            axes[1].errorbar(c["difference"], i, xerr=[[c["difference"] - low], [high - c["difference"]]], fmt="o",
+                             color="C3" if c["role"] == "primary" else "C0", capsize=3)
+        axes[1].set_yticks(range(len(shown)), [f"{c['role']}: − {c['second']} ({c['operation']})" for c in shown],
+                           fontsize=8)
+        axes[1].axvline(0, color="grey", linestyle=":")
+        axes[1].invert_yaxis()
+        axes[1].set(title="Run 4 minus …, paired AUROC difference", xlabel="AUROC difference")
+        for axis in axes:
+            axis.grid(alpha=.2)
+        figure.tight_layout()
+        self._figure(figure, "test_run.png")
+        plt.close(figure)
+        return rows
+
     def train_when_ready(self, diagnostics=None):
         """Train (or resume) on a GPU unless a data check blocks it; on a CPU runtime explain the next step."""
         if self.run != "train":
@@ -1338,9 +1530,26 @@ class M3DNotebookSession:
         return summary
 
     def show_test_status(self):
-        self._html(table_html(["Test set", "Status"], [("Publisher test patients", 150),
-            ("Acquired / opened by this notebook", "0 / 0"), ("Metrics", "Not evaluated"),
-            ("Reason", "Keep test independent of training, checkpoint selection and threshold choice")]))
+        """Where the test set stands: acquired into its own store or not, scored once or not (reads records only)."""
+        from rsvt.experiments import m3d_test_run as test
+        found = test.find_scores(self.project / RUNS_RELATIVE)
+        path = self.test_store_root / "manifest.json"
+        if path.exists():
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            eligible = [v for v in manifest["volumes"] if v["eligible"]]
+            acquired = (f"acquired and verified in {TEST_STORE_RELATIVE}: {len(eligible)} eligible scans "
+                        f"({sum(v['kind'] == 'authentic' for v in eligible)} authentic) from "
+                        f"{len({v['patient_id'] for v in manifest['volumes']})} patients")
+        else:
+            acquired = "not acquired"
+        rows = [("Publisher test patients", sum(split == "test" for split in self.meta["split_of"].values())),
+                ("Test store (separate from the training store)", acquired),
+                ("Scored", f"once, in run {found[0].parent.parent.name}" if found else "not yet"),
+                ("Test scans scored in this session", self.test_opened),
+                ("Rule", "Scored once by RUN = \"test\" with the frozen models, thresholds and code; nothing about the "
+                         "models changes afterwards (docs/protocol_decisions.md, 1 Dec 2026)")]
+        self._html(table_html(["Test set", "Status"], rows))
+        return rows
 
     def verify_saved(self):
         summary = self.training_dir / "summary.json"
@@ -1393,7 +1602,16 @@ class M3DNotebookSession:
             record = json.loads(dense.read_text(encoding="utf-8"))
             text += (f"Dense baselines ({', '.join(record['trained_here'])}) on the patients of run {record['model']['run']}: "
                      + record["interpretation"] + "\n\n")
-        text += "Test volumes acquired/opened: 0.\n"
+        if self.test_report:
+            text += (f"Test run (scored once, in run {self.test_report['scored_in']}"
+                     + ("" if self.test_report["scored_in"] == self.root.name else "; shown again here, not rescored")
+                     + "): " + self.test_report["interpretation"] + "\n\n")
+        verification = self.root / "test_dataset_verification.json"
+        if verification.exists():
+            counts = json.loads(verification.read_text(encoding="utf-8"))["counts"]["volumes"]
+            text += ("Test store: verified in this session (" + ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
+                     + ").\n\n")
+        text += f"Test scans scored in this session: {self.test_opened}.\n"
         (self.root / "run_overview.md").write_text(text, encoding="utf-8")
         if (self.root / "run_overview.md").read_text(encoding="utf-8") != text:
             raise OSError("Run report readback failed")
@@ -1404,7 +1622,7 @@ class M3DNotebookSession:
             if path.is_file() and path.name != "notebook_receipt.json" and path.suffix in (".json", ".toml", ".md", ".png", ".pt"):
                 records[path.relative_to(self.root).as_posix()] = {"sha256": sha256_path(path), "bytes": path.stat().st_size}
         write_json(self.root / "notebook_receipt.json", {"schema_version": "m3d_notebook_receipt_v1", "files": records,
-                                                         "test_volumes_opened": 0})
+                                                         "test_volumes_opened": self.test_opened})
         for name, info in records.items():
             if sha256_path(self.root / name) != info["sha256"]:
                 raise OSError("Drive readback mismatch: " + name)

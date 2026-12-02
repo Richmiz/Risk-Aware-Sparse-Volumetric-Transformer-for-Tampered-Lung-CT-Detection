@@ -137,10 +137,11 @@ class NotebookSourceTests(unittest.TestCase):
         names=[name for name,_ in code]
         self.assertEqual(names[names.index('crop_check')+1],'training')  # the check comes before training
         cells=dict(code)
-        # 30 Nov (late): after run 4, the dense baselines on the same patients; 1 Dec: they are trained, so the
-        # default compares them again (paired differences, crop network alone) without training
-        self.assertIn('RUN = "baselines"',cells['settings'])
+        # 30 Nov (late): after run 4, the dense baselines on the same patients; 1 Dec: they are trained, so
+        # BASELINES = [] compares them again without training, and the default is the frozen test run
+        self.assertIn('RUN = "test"',cells['settings'])
         self.assertIn('BASELINES = []',cells['settings'])
+        self.assertIn('session.show_test_status()',cells['test'])
         self.assertIn('baselines=BASELINES',cells['session'])
         self.assertIn('CROP_WEIGHTS = "auto"',cells['settings'])
         self.assertIn('crop_weights=CROP_WEIGHTS',cells['session'])
