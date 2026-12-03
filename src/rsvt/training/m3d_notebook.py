@@ -1369,8 +1369,9 @@ class M3DNotebookSession:
                   f"{data['ineligible_volumes']}: " + "; ".join(f"{n}× {r}" for r, n in data["ineligible_by_reason"].items())
                   if data["ineligible_volumes"] else "0"),
                  ("Not acquired", "; ".join(f"{n}× {r}" for r, n in data["not_acquired"].items()) or "nothing"),
-                 ("Validation reproduction before the test", "every model matched its saved validation scores "
-                  f"(largest difference ≤ {report['reproduction']['tolerance']:g})"),
+                 ("Validation scores given again before the test (largest difference)", "; ".join(
+                     f"{report['labels'].get(n, n)} {m['max_difference']:.1e}" if m["max_difference"] is not None
+                     else f"{report['labels'].get(n, n)} not compared" for n, m in report["reproduction"]["models"].items())),
                  ("Earlier attempts that stopped before scores were written",
                   "; ".join(f"{a['run']} (code {(a.get('code_commit') or '?')[:12]})" for a in report["attempts"]) or "none"),
                  ("Scored", f"in run {report['scored_in']}, code {(report.get('code_commit') or 'unknown')[:12]}, "

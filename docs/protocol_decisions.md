@@ -288,11 +288,25 @@ rule or wording of the plan above. It adds checks and fixes details the plan lef
 | Test store | `datasets/m3dsynth_test_store` in project Drive, apart from the training store, built by the notebook's acquisition code with the same generators, seed and box rule; selection: no training or validation patient, every test patient. The run stops if the store holds any other patient, shares a patient with the training store, or used another box rule or other author tables |
 | Run once | Scores go to `outputs/rsvt_training/c2f_*/test/test_scores.json`. If such a file exists in any run, nothing is scored again; later sessions show the saved report (and finish it from the saved scores if a session stopped after writing them). Every attempt writes `attempt.json` with its code commit; the report lists earlier attempts |
 | Frozen files | Weights by the SHA-256 above, with their receipts' epochs. The files that fix the thresholds and link the runs by the SHA-256 in their runs' receipts of 30 Nov: `place_training.json` and run 4's validation predictions, `hard_negative_check_volumes.json`, each baseline's `result.json` and validation predictions; run 3's validation predictions, which have no receipt, by the checksum of the file read from Drive on 1 Dec (`74e9ca38…`). Run 4 must hold the frozen crop network tensor for tensor; run 4 and the baselines must come from run 3's configuration; the training store must be the one in run 3's run contract |
-| Reproduction | Before any test scan is opened, every model scores the validation scans of 10 validation patients (chosen by a seeded hash) and must give its saved validation scores within 1e-3 (probability, or logit for the crop network alone). Otherwise the run stops and no test scan is opened |
+| Reproduction | Before any test scan is opened, every model scores the validation scans of 10 validation patients (chosen by a seeded hash) and the largest difference from its saved validation scores (probability, or logit for the crop network alone) is recorded and reported, with whether it is within 1e-3. Until 3 December a difference above 1e-3 stopped the run; see the change below |
 | Scoring | The validation code paths: run 4 and the crop network alone from one scan of each test scan (an edited scan reuses its real series' crop scores outside the changed voxels, which gives the same scores), the dense models from their whole-scan views, run 3 with its router. A test scan without any candidate crop stops the run before scores are written, as run 4's place cache did |
 | Thresholds | Each model's threshold for a target false-positive rate is the training code's operating-point rule (strict `>`, at most the target share of that model's validation authentic scans above it) |
 | Wall time | Median of the first 20 authentic test scans (sorted by volume id) after one warm-up scan; each pipeline from the stored series: the whole-scan view built on the GPU, then the scan or forward pass and the scan classifier |
 | Analysis | `test_report.json` is computed from `test_scores.json` alone, which holds every test score and each model's validation authentic scores |
+
+### Change of 3 December 2026, after a test attempt that opened no test scan
+
+The first attempt (`c2f_20261202T115825_413289Z`, commit `1c9f9e6`, NVIDIA RTX PRO 6000) acquired and verified the
+test store (150 patients; 152 authentic and 2,030 edited scans; full read-back of 2,182 files passed), then stopped at
+the reproduction check: run 3 differed from its saved validation scores by 0.00106 (limit 1e-3). Run 4 and the crop
+network alone, validated on the same GPU type, differed by 0; the dense baselines, validated on an A100, by at most
+8e-5. Run 3 was validated on an L4, where it had reproduced its scores exactly on 30 November, so the difference is
+GPU arithmetic, not a code or file change. The attempt's record shows 0 test scans opened.
+
+| Item | Decision |
+|---|---|
+| Reproduction check | Recorded and reported, no longer a stop (user decision): it was a precaution added on 1 December, not part of the frozen plan. Frozen files are still checked by SHA-256 and still stop the run |
+| Everything else | Unchanged: models, endpoints, comparisons, threshold rule, wording |
 
 Kelanjutan QA 13 November: run `qa_20261113T005049_219029Z` telah direview dari
 Drive. Semua 103 file metadata cocok checksum; 300 hash header sampel cocok F01;

@@ -245,23 +245,26 @@ class TestRun(unittest.TestCase):
         self.assertEqual(set(reproduction["models"]), set(test.MODEL_ORDER))
         self.assertEqual(reproduction["test_volumes_opened"], 0)
         self.assertEqual(reproduction["validation_patients"], 1)
-        # A model that no longer gives its saved validation scores: nothing on the test set is opened or scored.
+        # A model that no longer gives its saved validation scores: the difference is recorded and reported, and the
+        # test set is still scored (since 3 December 2026 the check does not stop the run).
         parent = self.copy_project("bad_reproduction")
         path = parent / RUNS[test.RUN4] / "place_training" / places.PREDICTIONS
         rows = json.loads(path.read_text(encoding="utf-8"))
         rows[0]["tamper_probability"] = min(1., rows[0]["tamper_probability"] + .1)
         write_json(path, rows)
         frozen = frozen_for(parent)
-        test_store = M3DStore(self.test_store.root, self.root / "test_never")
         output = parent / "c2f_20261201T000000_000000Z" / test.FOLDER
-        with mock.patch.object(test_store, "localize", side_effect=AssertionError("test scans opened")):
-            with self.assertRaisesRegex(ValueError, r"does not give its saved validation scores \(rsvt_run4\)"):
-                test.test_run(parent, M3DStore(self.fx.store, self.root / "cache_bad"), test_store, output, device="cpu",
-                              frozen=frozen, specs=SPECS, settings=FAST)
-        self.assertFalse(json.loads((output / test.REPRODUCTION).read_text(encoding="utf-8"))["match"])
-        self.assertFalse((output / test.SCORES).exists())
-        self.assertEqual(test.find_scores(parent), [])
-        # The repeated attempt records the one that stopped.
+        report = test.test_run(parent, M3DStore(self.fx.store, self.root / "cache_bad"),
+                               M3DStore(self.test_store.root, self.root / "test_bad"), output, device="cpu",
+                               frozen=frozen, specs=SPECS, settings=FAST)
+        saved = json.loads((output / test.REPRODUCTION).read_text(encoding="utf-8"))
+        self.assertFalse(saved["match"])
+        self.assertEqual([n for n, m in saved["models"].items() if not m["match"]], [test.RUN4_NAME])
+        self.assertGreater(saved["models"][test.RUN4_NAME]["max_difference"], .05)
+        self.assertEqual(report["reproduction"]["models"], saved["models"])
+        self.assertEqual(test.find_scores(parent), [output / test.SCORES])
+        self.assertGreater(report["test_volumes_opened"], 0)
+        # A later attempt lists this one with its reproduction result.
         attempts = test.earlier_attempts(parent, parent / "c2f_20261201T010000_000000Z" / test.FOLDER)
         self.assertEqual([(a["run"], a["reproduction_match"]) for a in attempts], [("c2f_20261201T000000_000000Z", False)])
 
