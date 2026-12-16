@@ -119,6 +119,17 @@ class NotebookSourceTests(unittest.TestCase):
                     self.assertEqual(scope['RESUME_FOLDER'],expected)
                     self.assertEqual(len(scope['RSVT_COMMIT']),40)
                     if expected:self.assertEqual(scope['RSVT_COMMIT'],head)
+                # An interrupted comparison pins its code without resuming the training session.
+                folder=runs/'c2f_comparison'/'authors_comparison'
+                (folder/'checkpoints').mkdir(parents=True)
+                (folder/'checkpoints'/'chunk.json').write_text('{}',encoding='utf-8')
+                (folder/'attempt.json').write_text(json.dumps({'code_commit':head}),encoding='utf-8')
+                scope={'PROJECT':str(tmp/'project'),'REPOSITORY':str(ROOT),'CODE_REF':'missing-ref',
+                       'RESUME_SESSION':'auto','RUN':'authors_comparison'}
+                with patch('sys.stdout'):
+                    exec(compile(source,'code-cell','exec'),scope)
+                self.assertEqual(scope['RSVT_COMMIT'],head)
+                self.assertFalse(scope['RESUME_FOLDER'])
             finally:
                 sys.path[:]=before
 
@@ -138,8 +149,9 @@ class NotebookSourceTests(unittest.TestCase):
         self.assertEqual(names[names.index('crop_check')+1],'training')  # the check comes before training
         cells=dict(code)
         # 30 Nov (late): after run 4, the dense baselines on the same patients; 1 Dec: they are trained, so
-        # BASELINES = [] compares them again without training, and the default is the frozen test run
-        self.assertIn('RUN = "test"',cells['settings'])
+        # BASELINES = [] compares them again without training, and the default was the frozen test run; 16 Dec: the
+        # test was scored on 3 Dec, so the default is the post hoc comparison with the M3Dsynth paper's detectors
+        self.assertIn('RUN = "authors_comparison"',cells['settings'])
         self.assertIn('BASELINES = []',cells['settings'])
         self.assertIn('session.show_test_status()',cells['test'])
         self.assertIn('baselines=BASELINES',cells['session'])

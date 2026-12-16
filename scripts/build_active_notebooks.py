@@ -58,6 +58,10 @@ is saved in Drive. The frozen test plan is in docs/protocol_decisions.md; the te
 1 Dec 2026 (later): the test run is built and is the default (`RUN = "test"`, section 12). On a CPU
 runtime it downloads the publisher's test patients into a store of their own and verifies them; on a
 GPU runtime the frozen models score every test scan once. Section 16 shows where the test set stands.
+
+16 Dec 2026: the test was scored once on 3 Dec. `RUN = "authors_comparison"` is the default: on a GPU
+runtime the frozen crop network scores the M3Dsynth authors' test images once (post hoc comparison with
+the paper's detectors, section 12); later runs show the saved result.
 """
 
 from copy import deepcopy
@@ -83,7 +87,7 @@ CODE_CELL = (
     'CODE_ROOT = Path("/content/rsvt-code")\n'
     'env = dict(os.environ, GIT_TERMINAL_PROMPT="0")\n'
     '\n'
-    '# A resumed run keeps the code commit it started with. Only training runs are continued.\n'
+    '# A resumed run keeps the code commit it started with. Comparison checkpoints are restored into a new session.\n'
     'RESUME_FOLDER, ref = "", CODE_REF\n'
     'if RESUME_SESSION == "auto":\n'
     '    runs = Path(PROJECT, "outputs/rsvt_training").glob("c2f_*/notebook_session.json") if RUN == "train" else []\n'
@@ -98,6 +102,14 @@ CODE_CELL = (
     '    record = json.loads(Path(RESUME_FOLDER, "notebook_session.json").read_text(encoding="utf-8"))\n'
     '    ref = record.get("code_commit") or CODE_REF\n'
     '    print("Continuing the unfinished run", RESUME_FOLDER)\n'
+    '\n'
+    'if RUN == "authors_comparison":\n'
+    '    runs = Path(PROJECT, "outputs/rsvt_training")\n'
+    '    parts = sorted(runs.glob("c2f_*/authors_comparison/checkpoints/*.json"))\n'
+    '    if parts and not any(runs.glob("c2f_*/authors_comparison/comparison_scores.json")):\n'
+    '        attempt = json.loads((parts[0].parents[1] / "attempt.json").read_text(encoding="utf-8"))\n'
+    '        ref = attempt["code_commit"] or CODE_REF\n'
+    '        print("Restoring comparison checkpoints at commit", ref)\n'
     '\n'
     'def git(*args):\n'
     '    done = subprocess.run(["git", *args], env=env, capture_output=True, text=True)\n'
@@ -149,7 +161,8 @@ def training_notebook():
         '# RSVT — M3Dsynth Training and Results (coarse-to-fine)\n\n'
         'This notebook prepares the **M3Dsynth** dataset (manipulated LIDC-IDRI lung CT: nodule removal and insertion by '
         'CycleGAN, pix2pix and diffusion generators), checks it, trains the coarse-to-fine RSVT and shows its results; '
-        'with `RUN = "test"` (the default) it runs the frozen test.\n\n'
+        'the frozen test was scored once on 3 Dec 2026, and with `RUN = "authors_comparison"` (the default) it scores '
+        'the M3Dsynth authors\' test images once for a post hoc comparison with the paper\'s detectors.\n\n'
         '**Just Run all; the defaults are ready.** Each run decides what to do from what is already saved in Drive:\n\n'
         '1. **First, on a CPU runtime** (cheapest): it downloads and verifies the dataset, runs the data checks and stops '
         'before training. This takes hours; keep the tab open.\n'
@@ -157,12 +170,17 @@ def training_notebook():
         'publisher\'s 150 test patients into a store of their own (one more pass over the three author archives, about '
         '474 GB streamed, several hours) and verifies them; nothing is scored. Then on a GPU runtime (Runtime → Change '
         'runtime type → L4) the frozen models score every test scan once (about 1–1½ hours). Once test scores exist, '
-        'every later run shows them and never scores again.\n'
-        '3. **Other runs need a GPU runtime**: `RUN = "baselines"` compares the dense baselines (or trains those named '
+        'every later run shows them and never scores again (scored on 3 Dec 2026).\n'
+        '3. **The comparison with the M3Dsynth paper** (`RUN = "authors_comparison"`, the default since 16 Dec 2026; '
+        'post hoc). On a GPU runtime (A100 or L4) the frozen crop network scores the authors\' test images once: 64 '
+        'slices of the full slice around each edited or unedited site, plus matching authentic windows. Later runs show the '
+        'saved result.\n'
+        '4. **Other runs need a GPU runtime**: `RUN = "baselines"` compares the dense baselines (or trains those named '
         'in `BASELINES`), `"place_training"` is run 4, `"train"` trains the model, and `"hard_negative_check"`, '
         '`"scan_check"`, `"pretrain_check"` and `"crop_check"` repeat the earlier checks (section 12). The saved dataset '
         'is read back in full once; later runs skip that unless `RECHECK_DATASET = True`.\n'
-        '4. **After a disconnect**, Run all again with `RUN = "train"`: it continues the unfinished training run with the '
+        '5. **After a disconnect**, keep `RUN = "authors_comparison"` and Run all again to reuse verified windows. '
+        'Use one runtime at a time. For training only, Run all again with `RUN = "train"`: it continues the unfinished training run with the '
         'code it started with.\n\n'
         'When a run finishes and every saved file has been read back, the last cell waits for Google Drive to finish '
         'uploading and then releases the runtime so it stops using compute units; the outputs stay visible.\n\n'
@@ -195,7 +213,7 @@ def training_notebook():
          'and compares the finished ones again.',
          'PROJECT = "/content/drive/MyDrive/Research/LUNG-CT-SCAN"\n'
          f'REPOSITORY = "{REPOSITORY}"\n'
-         'RUN = "test"               # frozen test run (CPU: test data; GPU: score once); or "baselines", "train", a check\n'
+         'RUN = "authors_comparison" # M3Dsynth paper comparison (GPU, once); or "test", "baselines", "train", a check\n'
          'BASELINES = []             # RUN = "baselines": models to train; [] = compare the finished ones again\n'
          'SCAN_MODEL = "auto"        # run 4 and checks: the trained run they use; "auto" = newest with a selected model\n'
          'CROP_WEIGHTS = "auto"      # run 4: crop network of the newest hard-negative check of that run\n'
@@ -266,14 +284,21 @@ def training_notebook():
          'Why: see parameters and compute. The 96³ view gives anatomy context and a router chooses K native-resolution crops; '
          'evidence is read only there. The table compares this with running the same encoder over the whole native volume.',
          'if session.has_store():\n    parameter_count = session.show_model()\n'),
-        ('crop_check','12. The test run, or baselines, run 4 or a check, as RUN says',
+        ('crop_check','12. The comparison with the M3Dsynth paper, the test run, baselines, run 4 or a check, as RUN says',
          'Why: run 4 reached validation AUROC 0.76 for removal and 0.74 for insertion, ahead of the dense baselines on '
          'the same patients (best 0.63 and 0.59), so the models are frozen and the test plan was written before any test '
-         'patient was acquired (docs/protocol_decisions.md, 1 Dec 2026). With `RUN = "test"` (the default) this shows '
+         'patient was acquired (docs/protocol_decisions.md, 1 Dec 2026); the test was scored once on 3 Dec 2026. With '
+         '`RUN = "authors_comparison"` (the default since 16 Dec 2026; post hoc, planned before it was run) the frozen '
+         'crop network scores the M3Dsynth authors\' test images once on a GPU: 64 slices of the full slice around each '
+         'edited or unedited site. The report also covers matched controls, top-1/5/16 localization, padding, low '
+         'false-alarm rates and patient-balanced comparisons. Checkpoints are saved every 32 unique windows. Expected '
+         'output: balanced accuracy at probability 0.5, the share of edited images caught when 1% of authentic images '
+         'are flagged (Pd@1%) and AUROC, by generator and operation, beside the same measures on whole test scans. If '
+         'it was scored already, it shows that result. With `RUN = "test"` this shows '
          'the test data plan, then builds the test store from the publisher\'s test patients (first run; a CPU runtime is '
          'enough) or reads it back, and on a CPU runtime stops there. On a GPU it checks every frozen file against its '
-         'checksum; every model then scores the validation scans of 10 patients again and must give its saved scores, '
-         'or nothing on the test set is opened. Then run 4, the crop network alone, the three dense baselines and run 3 '
+         'checksum; every model then scores the validation scans of 10 patients again, and the largest difference '
+         'from its saved scores is recorded. Then run 4, the crop network alone, the three dense baselines and run 3 '
          '(reference) score every test scan once, and the scores are saved before anything is computed from them. '
          'Expected output: test AUROC with 95% intervals by patient; the plan\'s paired comparisons (primary: removal, '
          'run 4 minus `resnet3d_192`; key secondary: run 4 minus the crop network alone); AUROC by generator; recall at '

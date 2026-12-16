@@ -35,9 +35,10 @@ TEST_STORE_RELATIVE = "datasets/m3dsynth_test_store"
 RUNS_RELATIVE = "outputs/rsvt_training"
 METADATA_RELATIVE = "data/raw/m3dsynth/metadata"
 UID_MAP_RELATIVE = "reports/supplementary/data_label_audit_20261111/metadata_review_v2/m3dsynth_source_groups.csv"
-# What a GPU runtime does: train the model, run one of the checks (no training), or the frozen test run.
+# What a GPU runtime does: train the model, run one of the checks (no training), the frozen test run, or the post hoc
+# comparison with the M3Dsynth paper's detectors (16 Dec 2026).
 RUNS = ("train", "crop_check", "pretrain_check", "scan_check", "hard_negative_check", "place_training", "baselines",
-        "test")
+        "test", "authors_comparison")
 
 
 class M3DNotebookSession:
@@ -53,6 +54,8 @@ class M3DNotebookSession:
         # Test scans scored by a model in this session (only RUN = "test" scores any, once for the whole project),
         # and the test report this session produced or showed.
         self.test_opened, self.test_report = 0, None
+        # RUN = "authors_comparison": the post hoc comparison report this session produced or showed.
+        self.comparison_report = None
         # RUN = "scan_check" / "hard_negative_check" / "place_training": the training run whose selected model is
         # used ("auto" = the newest that saved one). "place_training" also takes the crop network of a hard-negative
         # check of that run ("auto" = the newest).
@@ -111,6 +114,7 @@ class M3DNotebookSession:
                                                   "code_commit": code_commit, "run": run, "fine_init": self.fine_init,
                                                   "created_utc": datetime.now(timezone.utc).isoformat(),
                                                   "test_status": "frozen_test_run" if run == "test" else
+                                                  "post_hoc_authors_comparison" if run == "authors_comparison" else
                                                   "not_acquired_reserved_for_final_evaluation"})
         if metadata_dir is None:
             # A GitHub checkout has no author tables: fetch them at the pinned commit (checksum-verified).
@@ -678,6 +682,8 @@ class M3DNotebookSession:
             return self.run_baselines(**settings)
         if self.run == "test":
             return self.run_test(**settings)
+        if self.run == "authors_comparison":
+            return self.run_authors_comparison(**settings)
         self._html('<p>No check in this run (RUN = "train"); training follows in the next section.</p>')
         return None
 
@@ -1421,6 +1427,153 @@ class M3DNotebookSession:
         plt.close(figure)
         return rows
 
+    def _archive_comparison_source(self):
+        """Keep a private run snapshot from the exact Git checkout, excluding fetched data."""
+        import subprocess
+        from zipfile import ZipFile
+        head = subprocess.check_output(["git", "-C", str(self.code_root), "rev-parse", "HEAD"], text=True).strip()
+        if head != self.code_commit:
+            raise ValueError("Comparison commit differs from the notebook checkout")
+        notebook = "notebooks/01_RSVT_TRAINING.ipynb"
+        bundle = subprocess.check_output(["git", "-C", str(self.code_root), "archive", "--format=zip", head,
+                                          "src", "configs", "requirements", "scripts/build_active_notebooks.py",
+                                          "docs/protocol_decisions.md", notebook])
+        with ZipFile(BytesIO(bundle)) as archive:
+            snapshot = archive.read(notebook)
+        for name, data in (("comparison_source.zip", bundle), (Path(notebook).name, snapshot)):
+            path = self.root / name
+            path.write_bytes(data)
+            if path.read_bytes() != data:
+                raise OSError("Comparison source readback failed")
+            self.artifacts[name] = {"sha256": sha256_path(path)}
+
+    def run_authors_comparison(self, *, device=None, **settings):
+        """With RUN = "authors_comparison": score the M3Dsynth authors' test images once with the frozen crop network
+        (post hoc, plan of 16 Dec 2026), or show the saved result."""
+        if self.run != "authors_comparison":
+            self._html(f'<p>Comparison with the M3Dsynth paper skipped (RUN = "{self.run}").</p>')
+            return None
+        from rsvt.experiments import m3d_authors_comparison as comparison
+        parent = self.project / RUNS_RELATIVE
+        found = comparison.find_scores(parent)
+        if found:  # run once: show that result, never score again
+            report, computed = comparison.saved_report(found[0], parent)
+            if computed:  # the scoring session stopped after writing its scores: finish its report from them
+                self._save_json(f"{comparison.FOLDER}/{comparison.REPORT}", report)
+            self._html(f"<p><b>The comparison was scored once, in run {escape(found[0].parent.parent.name)}; nothing "
+                       "is scored again.</b></p>")
+            self.comparison_report = report
+            self.show_authors_comparison(report)
+            return report
+        device = device or ("cuda" if torch.cuda.is_available() else None)
+        if device is None:
+            self._html("<p><b>No GPU in this runtime, so the comparison waits.</b> Switch to a GPU runtime (Runtime → "
+                       "Change runtime type → A100 or L4) and Run all with RUN = \"authors_comparison\".</p>")
+            return None
+        if self.display_enabled:
+            from IPython.display import HTML, display
+            self._handles["status"] = display(HTML("<p>Checking the frozen files and the test data…</p>"), display_id=True)
+        if not self.fixture_mode:
+            self._archive_comparison_source()
+        report = comparison.comparison_run(parent, M3DStore(self.test_store_root, self.test_cache_root),
+                                           self.metadata_dir / "centers.csv", self.root / comparison.FOLDER,
+                                           device=device, code_commit=self.code_commit,
+                                           progress=self._progress_printer("[comparison]"), **settings)
+        self.comparison_report = report
+        self.test_opened = report["data"]["unique_windows"] - report["compute"]["restored_windows"]
+        for name in (comparison.ATTEMPT, comparison.SCORES, comparison.REPORT):
+            self.artifacts[f"{comparison.FOLDER}/{name}"] = {"sha256": sha256_path(self.root / comparison.FOLDER / name)}
+        self.show_authors_comparison(report)
+        return report
+
+    def show_authors_comparison(self, report):
+        def cell(entry, name, percent):
+            if entry is None:
+                return "—"
+            item = entry[name]
+            show = (lambda v: f"{100 * v:.1f}") if percent else (lambda v: f"{v:.2f}")
+            return show(item["value"]) + (f" [{show(item['ci95'][0])}–{show(item['ci95'][1])}]" if item["ci95"] else "")
+
+        paper = report.get("paper", {}).get("same_generator", {})
+
+        def rows(keys):
+            out = []
+            for label, key in keys:
+                a, b = report["images"].get(key), report["whole_scans"].get(key)
+                theirs = paper.get(key.split(":")[0]) if key.endswith(":all") else None
+                out.append([label, (a or {}).get("edited", 0)] + [cell(a, m, p) for m, p in measures]
+                           + [f"{theirs['accuracy']:.1f} / {theirs['pd_at_1_percent']:.1f}" if theirs else "—"]
+                           + [cell(b, m, p) for m, p in measures])
+            return out
+        measures = (("accuracy", True), ("pd_at_false_alarm", True), ("auroc", False))
+        generators = sorted({k.split(":")[0] for k in report["images"]} - {"all"})
+        headers = ["Edited", "Edited images", "Images: accuracy %", "Images: Pd@1% %", "Images: AUROC",
+                   "Paper, TruFor (same generator): accuracy % / Pd@1% %", "Whole scans: accuracy %",
+                   "Whole scans: Pd@1% %", "Whole scans: AUROC"]
+        data = report["data"]
+        facts = [("Images scored: authentic / removal / insertion", " / ".join(
+                     str(data["scored"].get(k, 0)) for k in ("authentic", "removal", "insertion"))),
+                 ("Test patients", data["patients"]),
+                 ("Left out, by reason", "; ".join(f"{n}× {r}" for r, n in data["left_out"].items()) or "none"),
+                 ("Images where no crop passed the body test (every crop scored)", len(data["images_without_body_crop"])),
+                 ("Crops per image (median)", report["compute"]["crops_per_image_median"]),
+                 ("Scored", f"in run {report['scored_in']}, code {(report.get('code_commit') or 'unknown')[:12]}, "
+                            f"{report['written_utc'][:16]} UTC, on {report['compute']['device']}")]
+        self._html("<h3>Comparison with the M3Dsynth paper's detectors (post hoc, run once)</h3>"
+                   + "<h4>By generator, both operations pooled (as in the paper's table)</h4>"
+                   + table_html(headers, rows([("All generators", "all:all")] + [(g, f"{g}:all") for g in generators]))
+                   + "<h4>By operation, all generators</h4>"
+                   + table_html(headers, rows([(op, f"all:{op}") for op in ("removal", "insertion")]))
+                   + "<p>Images: the authors' test images (64 slices of the full slice around each site; authentic "
+                     "images from the unedited scans at the same sites). Whole scans: the frozen test's scores of the "
+                     "same crop network. Accuracy: balanced, at probability 0.5. Pd@1%: edited items caught at the "
+                     "threshold that flags at most 1% of authentic items. Brackets: 95% intervals resampling test "
+                     "patients. Paper: its Table 3 as printed; its detectors were trained on one generator each, and it "
+                     "does not say which pristine images set its 1% threshold.</p>"
+                   + table_html(["Data", "Value"], facts)
+                   + f"<p><b>Result:</b> {escape(report['interpretation'])}</p>")
+        if "matched" in report:
+            checks, localization = [], []
+            for key, pairs in report["matched"].items():
+                loc = report["localization"][key]
+                delta = report["centered_minus_whole"][key]
+                common = report["patient_balanced_common"]["centered_minus_whole"][key]
+                checks.append([key, pairs["pairs"], cell(pairs, "concordance", True),
+                               cell(pairs, "median_logit_difference", False), cell(delta, "auroc", False),
+                               cell(common, "auroc", False)])
+                localization.append([key, *[cell(loc, f"{m}_{k}", True)
+                                             for k in (1, 5, 16) for m in ("hit", "chance")],
+                                     cell(loc, "median_distance_mm", False), cell(loc, "mask_fraction_16", True)])
+            operating = []
+            for label, entry in [("Centered", report["images"]["all:all"]),
+                                 ("Whole", report["whole_scans"]["all:all"])]:
+                for target, metric in (("1%", "pd_at_false_alarm"), ("5%", "pd_at_5"), ("10%", "pd_at_10")):
+                    op = entry["operating_points"][target]
+                    operating.append([label, target, f"{op['false_positives']}/{op['authentic']}",
+                                      f"{100 * op['achieved_fpr']:.2f}", cell(entry, metric, True),
+                                      f"{entry['partial_auc_0_10']['value']:.4f}"])
+            coverage = report["coverage"]
+            audit = [[name, v["edited"], v["authentic"], cell(v["metrics"], "auroc", False)]
+                     for name, v in report["padding"].items()]
+            self._html("<h4>Matched authentic windows and paired differences</h4>"
+                       "<p>Each edit is compared with the same unedited region. AUROC differences subtract the "
+                       "whole-scan result from the centered result. The last column gives patients equal weight "
+                       "within each class on shared cases.</p>"
+                       + table_html(["Group", "Pairs", "Concordance %", "Median logit change", "AUROC difference",
+                                     "Patient-balanced difference"], checks)
+                       + "<h4>Localization within centered windows</h4>"
+                       + table_html(["Group", "Top 1 %", "Chance %", "Top 5 %", "Chance %", "Top 16 %", "Chance %",
+                                     "Median distance (mm)", "Top 16 mask coverage %"], localization)
+                       + "<h4>Thresholds estimated on authentic test items</h4>"
+                       + table_html(["Setting", "Target FPR", "False alerts", "Actual FPR %", "Detection %",
+                                     "Raw partial AUC (0–0.10)"], operating)
+                       + "<h4>Window coverage</h4>" + table_html(["Window", "Edited", "Authentic", "AUROC"], audit)
+                       + f"<p>Of {coverage['edited']} edited windows, {coverage['center_inside']} contain the center "
+                         f"and {coverage['full_mask_inside']} contain the full mask. Mean padding across windows "
+                         f"was {100 * coverage['mean_padding_fraction']:.2f}%. Verified windows restored from "
+                         f"checkpoints: {report['compute']['restored_windows']} of {data['unique_windows']}.</p>")
+        return report
+
     def train_when_ready(self, diagnostics=None):
         """Train (or resume) on a GPU unless a data check blocks it; on a CPU runtime explain the next step."""
         if self.run != "train":
@@ -1532,8 +1685,10 @@ class M3DNotebookSession:
 
     def show_test_status(self):
         """Where the test set stands: acquired into its own store or not, scored once or not (reads records only)."""
+        from rsvt.experiments import m3d_authors_comparison as compare
         from rsvt.experiments import m3d_test_run as test
         found = test.find_scores(self.project / RUNS_RELATIVE)
+        compared = compare.find_scores(self.project / RUNS_RELATIVE)
         path = self.test_store_root / "manifest.json"
         if path.exists():
             manifest = json.loads(path.read_text(encoding="utf-8"))
@@ -1546,7 +1701,9 @@ class M3DNotebookSession:
         rows = [("Publisher test patients", sum(split == "test" for split in self.meta["split_of"].values())),
                 ("Test store (separate from the training store)", acquired),
                 ("Scored", f"once, in run {found[0].parent.parent.name}" if found else "not yet"),
-                ("Test scans scored in this session", self.test_opened),
+                ("Comparison with the M3Dsynth paper (post hoc)",
+                 f"scored once, in run {compared[0].parent.parent.name}" if compared else "not yet"),
+                ("Test scans (or comparison images) scored in this session", self.test_opened),
                 ("Rule", "Scored once by RUN = \"test\" with the frozen models, thresholds and code; nothing about the "
                          "models changes afterwards (docs/protocol_decisions.md, 1 Dec 2026)")]
         self._html(table_html(["Test set", "Status"], rows))
@@ -1607,12 +1764,45 @@ class M3DNotebookSession:
             text += (f"Test run (scored once, in run {self.test_report['scored_in']}"
                      + ("" if self.test_report["scored_in"] == self.root.name else "; shown again here, not rescored")
                      + "): " + self.test_report["interpretation"] + "\n\n")
+        if self.comparison_report:
+            text += (f"Comparison with the M3Dsynth paper (post hoc, scored once, in run "
+                     f"{self.comparison_report['scored_in']}"
+                     + ("" if self.comparison_report["scored_in"] == self.root.name else "; shown again here, not rescored")
+                     + "): " + self.comparison_report["interpretation"] + "\n\n")
         verification = self.root / "test_dataset_verification.json"
         if verification.exists():
             counts = json.loads(verification.read_text(encoding="utf-8"))["counts"]["volumes"]
             text += ("Test store: verified in this session (" + ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
                      + ").\n\n")
-        text += f"Test scans scored in this session: {self.test_opened}.\n"
+        if self.comparison_report and "matched" in self.comparison_report:
+            report = self.comparison_report
+            text += "### Matched windows and localization\n\n"
+            text += "| Group | Pairs | Concordance | Median logit change | Top 1 | Chance | Top 5 | Top 16 | Median mm |\n"
+            text += "|---|---:|---:|---:|---:|---:|---:|---:|---:|\n"
+
+            def interval(item):
+                ci = item["ci95"]
+                return f"{item['value']:.3f}" + (f" [{ci[0]:.3f}, {ci[1]:.3f}]" if ci else "")
+
+            for key, matched in report["matched"].items():
+                loc = report["localization"][key]
+                metrics = [matched["concordance"], matched["median_logit_difference"]]
+                metrics.extend(loc[m] for m in ("hit_1", "chance_1", "hit_5", "hit_16", "median_distance_mm"))
+                text += f"| {key} | {matched['pairs']} | " + " | ".join(map(interval, metrics)) + " |\n"
+            text += "\n### Centered and whole-scan performance\n\n"
+            text += "| Group | Setting | AUROC | Balanced accuracy | Pd@1% | Pd@5% | Pd@10% | Raw partial AUC |\n"
+            text += "|---|---|---:|---:|---:|---:|---:|---:|\n"
+            for key in report["images"]:
+                for name in ("images", "whole_scans", "centered_minus_whole", "patient_balanced_common"):
+                    table = report[name]
+                    entry = table["centered_minus_whole"][key] if name == "patient_balanced_common" else table[key]
+                    fields = ("auroc", "accuracy", "pd_at_false_alarm", "pd_at_5", "pd_at_10", "partial_auc_0_10")
+                    text += f"| {key} | {name} | " + " | ".join(interval(entry[m]) for m in fields) + " |\n"
+            text += ("\nThe patient-balanced row is the centered minus whole difference on common cases. "
+                     "Thresholds use authentic test scores. Brackets give 95% patient-bootstrap intervals.\n")
+            text += f"\nVerified windows in the full comparison {report['data']['unique_windows']}.\n"
+        else:
+            text += f"Test scans scored in this session: {self.test_opened}.\n"
         (self.root / "run_overview.md").write_text(text, encoding="utf-8")
         if (self.root / "run_overview.md").read_text(encoding="utf-8") != text:
             raise OSError("Run report readback failed")
@@ -1620,7 +1810,7 @@ class M3DNotebookSession:
             trainer.persist_receipt(self.training_dir)
         records = {}
         for path in sorted(self.root.rglob("*")):
-            if path.is_file() and path.name != "notebook_receipt.json" and path.suffix in (".json", ".toml", ".md", ".png", ".pt"):
+            if path.is_file() and path.name != "notebook_receipt.json" and path.suffix in (".json", ".toml", ".md", ".png", ".pt", ".zip", ".ipynb"):
                 records[path.relative_to(self.root).as_posix()] = {"sha256": sha256_path(path), "bytes": path.stat().st_size}
         write_json(self.root / "notebook_receipt.json", {"schema_version": "m3d_notebook_receipt_v1", "files": records,
                                                          "test_volumes_opened": self.test_opened})

@@ -759,7 +759,15 @@ code and the scan reading were the same for both. Details in the protocol decisi
 ## Running it
 
 Open `notebooks/01_RSVT_TRAINING.ipynb` in Colab from GitHub and use Run all.
-`RUN = "test"` (the default since 1 Dec) runs the frozen test in section 12: on a CPU
+`RUN = "authors_comparison"` (the default since 16 Dec) scores the M3Dsynth authors'
+test images once with the frozen crop network, in section 12, on a GPU (post hoc; plan in
+the protocol decisions); once scored, later runs show the result.
+   The comparison also scores matched authentic windows and reports localization, low-FPR performance,
+   padding, paired differences and patient-balanced estimates. After a disconnect, keep
+   `RUN = "authors_comparison"` and Run all again in one runtime. The notebook restores verified
+   Drive checkpoints at the original commit. See [the analysis plan](protocol_decisions.md).
+
+`RUN = "test"` (the default from 1 to 16 Dec) runs the frozen test in section 12: on a CPU
 runtime it builds and verifies the test store, on a GPU it scores the test set once, and
 once scores exist it only shows them. Otherwise, on a
 GPU, `RUN` chooses what the run does: `"baselines"` (the default from the late evening

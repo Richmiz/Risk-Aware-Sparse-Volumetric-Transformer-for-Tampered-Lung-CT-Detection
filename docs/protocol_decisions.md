@@ -405,8 +405,60 @@ for the crop network on the whole test scans, from the saved test scores, to sho
 The paper's numbers (TruFor, its best detector, same generator) are copied from its table as printed, after checking
 the table's layout in the PDF.
 
-Expected cost: one GPU session, under an hour on an A100. Scores are written and read back before anything is computed
-from them.
+The matched controls below increase inference time. Scores are written and read back before analysis.
+
+### Comparison implementation (16 December 2026, before it was run)
+
+`rsvt.experiments.m3d_authors_comparison`, `RUN = "authors_comparison"` in the notebook. Details the plan left open:
+
+| Item | Choice |
+|---|---|
+| Run once | If comparison scores exist in any run (`c2f_*/authors_comparison/comparison_scores.json`), nothing is scored again; later sessions show the saved report |
+| Inputs checked first | The saved test scores match their SHA-256; the test store is the one they were computed on (manifest checksum); `centers.csv` matches the authors' copy at the pinned commit; the crop network inside run 4 is the frozen one, as in the test |
+| Cutting an image | The store's crop at the centre, starting at centre − size / 2, which for even sizes is the authors' `c − od // 2`; the edit box is pasted for edited images |
+| Body test | On the image's own coarse view (exact area average to 96³, as every scan's coarse view). An image where no crop passes it has every crop scored, and is counted |
+| Pd@1% threshold | The rule used for the test's operating points: the lowest observed authentic score with at most 1% of authentic images strictly above it |
+| Intervals | 2,000 resamples of test patients, seed 13, percentile 95% intervals, for all three measures |
+| Check of the scoring | In the tests, an image the size of the whole scan and centred on it gives the frozen test's crop-network score |
+| The paper's numbers | Table 3 of arXiv 2309.07973v2, read from its HTML table, whose header puts the test generator above the training generator. TruFor trained and tested on the same generator, accuracy / Pd@1% (percent) as printed: pix2pix 95.0 / 100., CycleGAN 96.0 / 99.4, diffusion 94.9 / 99.6 |
+
+### Additional descriptive analyses fixed before the comparison (16 December 2026)
+
+All additions are post hoc with respect to the 3 December test. That test, its weights, thresholds,
+scores and primary comparison stay frozen. No model selection uses these results. The comparison
+uses the crop network alone. The 64-slice depth is our reconstruction choice. The published table
+provides context only because training, image selection and threshold calibration differ.
+
+1. Save the 16 highest logits and native crop starts per centered window, breaking ties by lattice
+   order. For each edit, report whether the declared data.csv center is in the union of the top
+   1, 5 and 16 visible crops, the fraction of the full author mask covered by each union, and the
+   median distance from the top crop's geometric center to the declared center in mm. The chance
+   hit probability is one minus C(N-H,k)/C(N,k), where H of N scored candidates contain the visible
+   center and k is capped at N. This measures localization within the window, before any transformer
+   or distinct-place suppression. It cannot establish full-scan localization.
+2. For each eligible edit, score the authentic series at exactly the same coordinates and window size.
+   Reuse identical windows. Report the median edited minus authentic logit and concordance (half credit
+   for ties). These additional controls never enter the authors' window benchmark. Report localization
+   and matched results overall, by generator, by operation and by their combination.
+3. Report centered minus whole differences for each metric using the same 2,000 patient resamples
+   (seed 13) for both settings and recalculating thresholds within each draw. All intervals are
+   percentile 95% intervals. Omit one-class draws and record valid draw counts. Differences include
+   control sampling and window construction effects, so they do not isolate search area.
+4. Report detection at empirical test false-positive budgets of 1%, 5% and 10% with strict greater-than
+   decisions, realized rates and false-positive counts. Include raw partial AUROC from 0 to 0.10
+   (maximum 0.10), using linear interpolation including at the boundary. These thresholds are separate
+   from the frozen validation operating points.
+5. Repeat the paired benchmark on common eligible volume IDs. Within each class and subgroup, divide
+   each patient's weight equally among their observations. Each sampled copy of a patient contributes
+   one unit per represented class. Report weighted false-positive rates alongside raw counts.
+6. Record each published window's out-of-scan voxel fraction, center inclusion and full author-mask
+   containment for edits. Report performance separately with and without padding when both classes exist.
+   Keep incomplete masks in the analysis. The mask is an annotation and can differ from changed voxels.
+7. Check unique published IDs, exclusions, frozen case coverage, matched identity and finite logits.
+   Save atomic, hashed chunks of 32 distinct windows on Drive. Resume only with matching commit, frozen
+   files, data and settings. Reject corruption or duplicates. Final scores block all further inference.
+   Only a partial uncommitted chunk may need repeating. Use a single runtime. The private score file
+   holds coordinates, identifiers and per-window details. Keep it and the checkpoints off GitHub.
 
 Kelanjutan QA 13 November: run `qa_20261113T005049_219029Z` telah direview dari
 Drive. Semua 103 file metadata cocok checksum; 300 hash header sampel cocok F01;
