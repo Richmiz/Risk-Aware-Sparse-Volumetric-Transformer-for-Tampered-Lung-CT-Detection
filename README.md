@@ -4,7 +4,7 @@ This repository contains the code for a study of detecting nodule injection and 
 
 **Research question.** Does reading native-resolution crops chosen over the whole scan detect nodule removal and insertion in 3D chest CT more accurately than dense 3D CNN and ViT models reading the whole scan, and at what compute? Removal of nodules is the endpoint of main interest. (Changed on 1 December 2026: the earlier question also asked for lower compute, which the validation results ruled out.)
 
-**Status.** The study is under development. Validation results are exploratory. The test set has not been opened; its evaluation plan was frozen on 1 December 2026 ([protocol decisions](docs/protocol_decisions.md)), and the test run that carries it out is built but has not been run.
+**Status.** The evaluation plan was frozen on 1 December 2026 and carried out once on 3 December 2026, on the publisher's 150 test patients ([protocol decisions](docs/protocol_decisions.md)). Run 4 detected nodule removal with AUROC 0.88 (0.84–0.91), against 0.55 (0.49–0.59) for the 3D ResNet-50 on the 192³ whole-scan view (paired difference +0.33, 95% interval +0.27 to +0.40), and insertion with 0.83 (0.80–0.86), against 0.55 (0.49–0.61) for the 3D ViT, at about 800 times the compute of the ResNet. Validation results and every analysis after the test are exploratory.
 
 ## Method
 

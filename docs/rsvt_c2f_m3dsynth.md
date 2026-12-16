@@ -693,7 +693,7 @@ Run 4's paired difference on the same 100 validation patients (2,000 draws, seed
 * Validation reuse: run 4's design was shaped by several looks at these scans, each
   baseline by one, so the lead is optimistic. The frozen test plan decides the claim.
 
-## Test run (built 1 December 2026, not run yet)
+## Test run (scored once, 3 December 2026)
 
 `rsvt.experiments.m3d_test_run`, `RUN = "test"` in the notebook (the default since
 1 Dec), carries out the frozen test plan of 1 Dec (protocol decisions). It adds only
@@ -737,8 +737,24 @@ checks and details the plan left open, listed under "Test run implementation" th
    and wall time per scan for the whole pipeline (median of 20 authentic test scans
    after a warm-up scan).
 
-Expected time: several hours on a CPU runtime for the test data (as for the training
-store), then about 1–1½ hours on an L4.
+It took about 9½ hours to acquire and verify the test store (on 2 Dec) and about 50
+minutes to score it on an A100 (on 3 Dec).
+
+**Result** (`c2f_20261203T114711_601767Z`; full tables in the protocol decisions).
+On 150 test patients (2,161 scans), run 4 detected removal with AUROC 0.88 (0.84–0.91)
+against 0.55 (0.49–0.59) for `resnet3d_192`, a paired difference of +0.33 (+0.27 to
++0.40): higher (primary endpoint). For insertion, 0.83 (0.80–0.86) against 0.55
+(0.49–0.61) for `vit3d_96`, +0.28 (+0.22 to +0.35): higher. Over the crop network
+alone the scan classifier adds +0.01 (+0.00 to +0.02) for each operation: higher, but
+small. At the thresholds that flagged 5% of validation authentic scans, run 4 flagged
+4.6% of test authentic scans and caught 57% of removals and 48% of insertions. It
+costs about 9.8 TMAC and 2.05 s per scan on an A100 (`resnet3d_192`: 12 GMAC, 0.15 s).
+
+**After the test (post hoc).** Run 4's test AUROCs are higher than on validation (0.76
+/ 0.74). About a third of that gap comes from slice thickness: 43% of the publisher's
+validation series have 3 mm slices against 16% of its test series, and run 4 is much
+better on thin slices (test removal 0.93 at 1.5 mm or less, 0.67 at 3 mm). The data
+code and the scan reading were the same for both. Details in the protocol decisions.
 
 ## Running it
 
@@ -790,8 +806,10 @@ runtime is kept.
 ## Limits
 
 * Exploratory engineering pilot: hyperparameters are starting values, operating
-  thresholds come from the same validation authentic volumes; the test run is built
-  but has not been run.
+  thresholds come from the same validation authentic volumes. The test set was scored
+  once, on 3 Dec 2026; every analysis after it is post hoc and descriptive.
+* Thick slices: run 4 is weakest on 3 mm slices (test removal AUROC 0.67), which are
+  rare in the training partition (7% of series).
 * CT-GAN also derives from LIDC-IDRI and its source identities are unresolved, so
   CT-GAN is not an independent external test until identities are reconciled.
 * The real-series conversion is a re-implementation; archive verification marks

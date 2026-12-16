@@ -308,6 +308,106 @@ GPU arithmetic, not a code or file change. The attempt's record shows 0 test sca
 | Reproduction check | Recorded and reported, no longer a stop (user decision): it was a precaution added on 1 December, not part of the frozen plan. Frozen files are still checked by SHA-256 and still stop the run |
 | Everything else | Unchanged: models, endpoints, comparisons, threshold rule, wording |
 
+## Test result (3 December 2026)
+
+The test set was scored once, in `c2f_20261203T114711_601767Z` (commit `cca1789`, NVIDIA A100-SXM4-40GB), with the
+frozen models on the publisher's 150 test patients: 2,161 scans (152 authentic, 671 removal, 1,338 insertion); 21
+edited samples were ineligible under the training store's box rule (changed voxels outside the stored box) and were
+not replaced. All 19 files of the run match its receipt, and the report's `scores_sha256` matches `test_scores.json`.
+The earlier attempt (`c2f_20261202T115825_413289Z`) opened no test scan.
+
+Plan comparisons (paired patient bootstrap, 2,000 draws, seed 13), as the report prints them:
+
+| Comparison | Operation | Difference (95% interval) | Reading |
+|---|---|---|---|
+| Primary: run 4 minus `resnet3d_192` | Removal | +0.33 (+0.27 to +0.40) | Higher |
+| Key secondary: run 4 minus the crop network alone | Removal | +0.01 (+0.00 to +0.02) | Higher |
+| Key secondary: run 4 minus the crop network alone | Insertion | +0.01 (+0.00 to +0.02) | Higher |
+| Secondary: run 4 minus `vit3d_96` | Insertion | +0.28 (+0.22 to +0.35) | Higher |
+
+Per model (descriptive). AUROC with patient-level 95% intervals; by generator removal / insertion; recall of removal /
+insertion at the thresholds that flagged 5% and 10% of each model's validation authentic scans, with the false-positive
+rate those thresholds gave on the test authentic scans; median multiply-accumulates and seconds per scan on the A100:
+
+| Model | Removal | Insertion | By generator | At 5% | At 10% | GMAC | Seconds |
+|---|---|---|---|---|---|---|---|
+| Run 4 | 0.88 (0.84–0.91) | 0.83 (0.80–0.86) | cycle 0.86/0.87, diffusion 0.93/0.93, pix2pix 0.79/0.71 | 4.6% FP; 57% / 48% | 9.9% FP; 66% / 59% | 9,764 | 2.05 |
+| Crop network alone | 0.86 (0.82–0.90) | 0.82 (0.79–0.85) | cycle 0.86/0.85, diffusion 0.93/0.93, pix2pix 0.76/0.69 | 2.0% FP; 47% / 39% | 5.9% FP; 58% / 50% | 9,664 | 2.06 |
+| `resnet3d_192` | 0.55 (0.49–0.59) | 0.53 (0.47–0.60) | cycle 0.53/0.53, diffusion 0.54/0.54, pix2pix 0.57/0.54 | 3.3% FP; 4% / 7% | 3.3% FP; 4% / 7% | 12.2 | 0.15 |
+| `vit3d_96` | 0.58 (0.52–0.63) | 0.55 (0.49–0.61) | cycle 0.56/0.55, diffusion 0.57/0.55, pix2pix 0.61/0.55 | 2.6% FP; 6% / 5% | 3.3% FP; 6% / 6% | 4.5 | 0.12 |
+| `resnet3d_96` | 0.57 (0.50–0.62) | 0.54 (0.48–0.59) | cycle 0.55/0.54, diffusion 0.56/0.54, pix2pix 0.60/0.54 | 5.3% FP; 11% / 10% | 7.2% FP; 13% / 12% | 1.5 | 0.13 |
+| Run 3 (reference) | 0.60 (0.55–0.66) | 0.58 (0.52–0.63) | cycle 0.62/0.61, diffusion 0.59/0.59, pix2pix 0.59/0.53 | 5.9% FP; 18% / 11% | 9.2% FP; 20% / 19% | 96.5 | 0.15 |
+
+Run 3 is not a faithful copy of run 3 as validated: on the A100 its validation scores differed from the saved ones by
+up to 0.29 (its router's crop choice is sensitive to GPU arithmetic), against at most 9e-5 for run 4, 6e-4 (logit)
+for the crop network alone and 3e-5 for the dense models. Its row is reported for completeness only.
+
+Reading, within the plan's scope: run 4 detects nodule removal on the test patients more accurately than the 3D
+ResNet-50 on the 192³ whole-scan view (primary endpoint), and insertion more accurately than the 3D ViT (secondary).
+The scan classifier adds a small amount over the crop network alone (+0.01 for each operation, intervals just above
+zero); most of the accuracy comes from the crop network's scan of native-resolution crops. Run 4 costs about 800 times
+the multiply-accumulates of `resnet3d_192` and about 14 times its wall time on the A100.
+
+## Analysis after the test (16 December 2026, post hoc, descriptive)
+
+Test AUROCs of run 4 were higher than on validation (removal 0.88 against 0.76, insertion 0.83 against 0.74), for every
+generator, while the dense models were lower (`resnet3d_192` 0.55 against 0.63 for removal). Checked from saved files
+only; no model was run and no test scan was opened again:
+
+| Question | Finding |
+|---|---|
+| Were the test scans prepared differently? | No. The store code last changed on 25 Nov (`74599e4`); the training store and the test store were both built with it, under the same box rule and author tables (checked by the test run). Before the test, run 4 gave its saved validation scores again within 9e-5, so it read scans as on validation |
+| Where does the gap show? | On both sides: run 4 scored test authentic scans lower (median 0.36 against 0.45) and test edited scans higher (removal median 0.98 against 0.71). The upper tail of authentic scores was alike, so the validation thresholds kept their false-positive rate (4.6% and 9.9%) |
+| Slice thickness | The publisher's partitions differ: 3 mm slices make up 7% of training series, 43% of validation series and 16% of test series; slices of 1.5 mm or less 47%, 29% and 58%. Run 4's AUROC (removal, insertion) by slice thickness, validation → test: 1.5 mm or less 0.90 → 0.93, 0.81 → 0.87; 2–2.5 mm 0.64 → 0.81, 0.68 → 0.79; 3 mm 0.72 → 0.67, 0.76 → 0.77 |
+| Thickness-matched | Within-thickness validation AUROCs weighted to the test's mix give 0.80 for removal and 0.77 for insertion. The test is still higher by +0.075 (95% interval +0.006 to +0.148) and +0.066 (+0.011 to +0.116) (independent patient bootstraps of the two groups, 1,000 draws, seed 13): thickness explains about a third of the gap; the rest is just outside chance and unexplained |
+| Generators | The M3Dsynth paper does not state which patients its generators were trained on, so whether test edits are easier cannot be checked; that would not explain the lower authentic scores |
+| Dense models | Lower on test, consistent with each baseline's checkpoint having been chosen on validation |
+
+Consequences: the plan's comparisons stand, since every model scored the same test scans, and run 4 leads
+`resnet3d_192` in every thickness group (closest at 3 mm: removal 0.67 against 0.54). Absolute test AUROCs depend on the
+slice-thickness mix and should be reported with the by-thickness rows; thick (3 mm) slices are a weakness of run 4.
+
+## Planned: comparison with the M3Dsynth paper's detectors (written 16 December 2026, not run yet)
+
+Post hoc, like the analysis above: it opens the test scans again, is run once, and does not change the test result.
+Purpose: score our model on the test images that the M3Dsynth authors' release defines, with their measures, so that
+the paper's detection table can be set beside our numbers. On whole scans no published detector is available to us.
+
+What the authors' release fixes (`data/dataset.py` and `data/centers.csv` at the pinned commit):
+
+* 2,827 test images, each cut from a scan around a centre given in `centers.csv`: 2,033 edited (cycle 794, diffusion
+  673, pix2pix 566) and 794 authentic, cut from the 152 test real series (150 patients) at the same sites as the edits.
+* Every centre lies in the middle of the slice in-plane (256, 256) and up to 16 slices above or below the edited site
+  (median 8). Parts of an image beyond the scan are zero.
+* The paper scores an image by the largest detector score over its slices. Its accuracy is the balanced accuracy at a
+  fixed threshold of 0.5; Pd@1% is the share of edited images caught at the threshold that flags 1% of pristine images.
+
+What it leaves open, and our choice:
+
+| Open point | Choice |
+|---|---|
+| Image size | 64 slices of the full 512 × 512 slice. The full slice fits the in-plane centres of 256. 64 slices is the depth whose training shift in `dataset.py` (4 + (64 − 40) / 2 = 16 slices) equals the largest offset of the test centres; with it the edited site is always at least 16 slices from the image's ends |
+| Pristine images for the Pd@1% threshold | The 794 authentic test images, the only pristine images the release defines for its test; labelled as set on test |
+| Training | The paper trains and tests each detector on one generator; our crop network was trained once on all three. We compare with the paper's same-generator results, its most favourable ones |
+
+Our model on an image: the frozen crop network (`c2f_20261130T104011_300487Z`) alone, on the image treated as the
+whole scan: 48 mm crops half a crop apart, voxels beyond the image zero and invalid as at a scan's border, the body
+test on the image's own coarse view, and the image score is the sigmoid of the largest crop logit. This is the
+counterpart of the paper's rule (a local detector, then the maximum). Run 4's scan classifier is not used, because it
+reads a coarse view of the whole scan; on whole scans it added +0.01.
+
+Images: every one whose sample is in the test store; images of ineligible samples (box rule) or without a row in
+`data.csv` are counted and left out.
+
+Reported, per generator with both operations pooled (as in the paper's table) and per operation: accuracy at 0.5,
+Pd@1% and AUROC, with 95% intervals that resample test patients (2,000 draws, seed 13). The same measures are given
+for the crop network on the whole test scans, from the saved test scores, to show what knowing the place is worth.
+The paper's numbers (TruFor, its best detector, same generator) are copied from its table as printed, after checking
+the table's layout in the PDF.
+
+Expected cost: one GPU session, under an hour on an A100. Scores are written and read back before anything is computed
+from them.
+
 Kelanjutan QA 13 November: run `qa_20261113T005049_219029Z` telah direview dari
 Drive. Semua 103 file metadata cocok checksum; 300 hash header sampel cocok F01;
 123 preview tercatat (110 train/13 validation), 25 titik test dikecualikan.
