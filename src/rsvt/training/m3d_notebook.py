@@ -37,8 +37,9 @@ METADATA_RELATIVE = "data/raw/m3dsynth/metadata"
 UID_MAP_RELATIVE = "reports/supplementary/data_label_audit_20261111/metadata_review_v2/m3dsynth_source_groups.csv"
 # What a GPU runtime does: train the model, run one of the checks (no training), the frozen test run, or the post hoc
 # comparison with the M3Dsynth paper's detectors (16 Dec 2026).
+FOLLOWUPS = ("seed_repeats", "trace_controls", "published_detector")
 RUNS = ("train", "crop_check", "pretrain_check", "scan_check", "hard_negative_check", "place_training", "baselines",
-        "test", "authors_comparison")
+        "test", "authors_comparison", *FOLLOWUPS)
 
 
 class M3DNotebookSession:
@@ -51,8 +52,9 @@ class M3DNotebookSession:
         if run not in RUNS:
             raise ValueError("RUN must be one of: " + ", ".join(f'"{r}"' for r in RUNS))
         self.run, self.code_commit = run, code_commit
-        # Test scans scored by a model in this session (only RUN = "test" scores any, once for the whole project),
-        # and the test report this session produced or showed.
+        if run in FOLLOWUPS and resume_session:
+            raise ValueError("Follow-ups automatically resume in their own folders. Leave RESUME_SESSION on auto.")
+        self.followup_report = None
         self.test_opened, self.test_report = 0, None
         # RUN = "authors_comparison": the post hoc comparison report this session produced or showed.
         self.comparison_report = None
@@ -114,6 +116,7 @@ class M3DNotebookSession:
                                                   "code_commit": code_commit, "run": run, "fine_init": self.fine_init,
                                                   "created_utc": datetime.now(timezone.utc).isoformat(),
                                                   "test_status": "frozen_test_run" if run == "test" else
+                                                  "post_hoc_" + run if run in FOLLOWUPS else
                                                   "post_hoc_authors_comparison" if run == "authors_comparison" else
                                                   "not_acquired_reserved_for_final_evaluation"})
         if metadata_dir is None:
@@ -668,6 +671,8 @@ class M3DNotebookSession:
     # ------------------------------------------------------------------ checks before training
     def run_check(self, **settings):
         """Section 12: the check that `RUN` names, or nothing when RUN = "train"."""
+        if self.run in FOLLOWUPS:
+            return self.run_followup(**settings)
         if self.run == "crop_check":
             return self.run_crop_check(**settings)
         if self.run == "pretrain_check":
@@ -1447,6 +1452,52 @@ class M3DNotebookSession:
                 raise OSError("Comparison source readback failed")
             self.artifacts[name] = {"sha256": sha256_path(path)}
 
+    def run_followup(self, *, device=None, pilot=False, **settings):
+        if self.run not in FOLLOWUPS:
+            return None
+        from rsvt.experiments import m3d_followup as experiment
+        parent = self.project / RUNS_RELATIVE
+        folder = parent / experiment.ROOT / self.run
+        device = device or ("cuda" if torch.cuda.is_available() else None)
+        if device is None and not (folder / "scores.json").exists():
+            raise RuntimeError("Choose a GPU runtime (preferably A100) and run all again.")
+        if not self.fixture_mode:
+            self._archive_comparison_source()
+        print("Post hoc outputs and restart files:", folder, flush=True)
+        report, self.test_opened = experiment.run_experiment(
+            parent, self._store(), M3DStore(self.test_store_root, self.test_cache_root),
+            self.run, device=device, code_commit=self.code_commit, pilot=pilot,
+            progress=lambda msg: print(msg, flush=True), **settings)
+        self.followup_report = report
+        self._save_json("followup_report.json", report)
+        if "pilot" in report:
+            print("Training-only timing. No test inference. Set HEXMIL_PILOT_ONLY = False for the full run.")
+            print(report["pilot"])
+            return report
+        def fmt(x):
+            return f"{x['value']:.4f}" + (" [%.4f, %.4f]" % tuple(x["ci95"]) if x["ci95"] else "")
+        for operation, result in report["operations"].items():
+            rows = []
+            for name, metric in result["models"].items():
+                point = metric["validation_fixed"]["0.05"]
+                rows.append((name, fmt(metric["auroc"]), fmt(metric["patient_equal"]),
+                             fmt(point["fpr"]), fmt(point.get("sensitivity") or point["sham_alarm_rate"])))
+            self._html(table_html([operation, "AUROC", "Patient-weighted AUROC", "FPR", "Edited or sham alert rate"], rows))
+            if "outside_changed" in result:
+                print(operation, "Outside-only subset:", result["outside_changed"], result.get("outside_subset_paired"))
+                print("Sham alerts are on authentic tissue, not nodule edits.")
+            for name, metric in result.items():
+                if name.startswith("mean_repeat_minus_"):
+                    print(operation, name, fmt(metric["auroc"]), "patient-weighted", fmt(metric["patient_equal"]))
+            for name, metric in result["paired_differences"].items():
+                if name.startswith("hexmil") or name == "logistic minus crop":
+                    print(operation, name, fmt(metric["auroc"]))
+            if "localization" in result:
+                print(operation, "Whole-scan center hits and chance:",
+                      {k: fmt(v) for k, v in result["localization"].items()})
+        print("Thresholds fixed on validation at the 5% target. Full results in followup_report.json.")
+        return report
+
     def run_authors_comparison(self, *, device=None, **settings):
         """With RUN = "authors_comparison": score the M3Dsynth authors' test images once with the frozen crop network
         (post hoc, plan of 16 Dec 2026), or show the saved result."""
@@ -1576,6 +1627,9 @@ class M3DNotebookSession:
 
     def train_when_ready(self, diagnostics=None):
         """Train (or resume) on a GPU unless a data check blocks it; on a CPU runtime explain the next step."""
+        if self.run in FOLLOWUPS:
+            self._html("<p>Section 12 handled this experiment. The original training workflow is skipped.</p>")
+            return None
         if self.run != "train":
             self._html(f'<p><b>No training in this run</b> (RUN = "{self.run}"). Set RUN = "train" in section 1 to '
                        "train the model.</p>")
@@ -1729,6 +1783,8 @@ class M3DNotebookSession:
             if m.get("with_site_crop"):
                 text += (f"Diagnostic with the edit's crop added: tamper AUROC {m['with_site_crop']['tamper_auroc']}; "
                          f"that crop alone {m['with_site_crop']['crop_tamper_auroc']}.\n\n")
+        elif self.followup_report:
+            text += f"Post hoc {self.run}. See followup_report.json. The frozen test is unchanged.\n\n"
         elif self.run == "train":
             text += "Training has not completed yet.\n\n"
         else:

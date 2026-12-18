@@ -55,10 +55,20 @@ The study trains and validates on M3Dsynth, which edits LIDC-IDRI scans with thr
 
 ## Running the study
 
-[Open `notebooks/01_RSVT_TRAINING.ipynb` in Colab](https://colab.research.google.com/github/Richmiz/Risk-Aware-Sparse-Volumetric-Transformer-for-Tampered-Lung-CT-Detection/blob/main/notebooks/01_RSVT_TRAINING.ipynb) and use Run all; the defaults are ready. The notebook decides each stage from what is already saved in Google Drive:
+[Open `notebooks/01_RSVT_TRAINING.ipynb` in Colab](https://colab.research.google.com/github/Richmiz/Risk-Aware-Sparse-Volumetric-Transformer-for-Tampered-Lung-CT-Detection/blob/main/notebooks/01_RSVT_TRAINING.ipynb) and choose a single experiment in section 1. Keep `CODE_REF = "main"` and `RESUME_SESSION = "auto"`. Run all on a GPU, preferably an A100. Follow-ups require the original training and test stores and frozen runs. They do not acquire a fresh dataset.
+
+| RUN | Work performed |
+| --- | --- |
+| `seed_repeats` (default) | Five repeats of stage 4, logistic aggregation and whole-scan center localization with chance references |
+| `trace_controls` | Frozen-model spatial controls, sham alerts, smoothing, resampling and JPEG 2000 |
+| `published_detector` | HexMIL adaptation. Run the timing pilot first, then set `HEXMIL_PILOT_ONLY = False` and run all for full training and evaluation |
+
+Use one runtime at a time. After a disconnect reopen the notebook with the same option. It restores the original commit and verified work. Each session saves `followup_report.json`. The complete private checkpoints, scores and reports are in `outputs/rsvt_training/posthoc_v1/<RUN>/` in the project Drive folder. The [analysis plan](docs/protocol_decisions.md) distinguishes these post hoc results from the frozen test. The pilot does not score any test scans.
+
+### Earlier run options
 
 1. On a CPU runtime it checks free space, downloads and verifies the selected M3Dsynth samples and their LIDC-IDRI source series, runs the resolution and shortcut checks, and stops before training.
-2. The default since 16 December 2026, `RUN = "authors_comparison"`, compares the model with the detectors of the M3Dsynth paper after the test (post hoc). On a GPU runtime the frozen crop network scores the authors' test images once (64 slices of the full slice around each edited or unedited site, as the authors' code cuts them) and reports balanced accuracy, the share of edited images caught at 1% false alarms and AUROC, beside the same measures on whole test scans. `RUN = "test"` is the frozen test run, scored once on 3 December 2026. On a CPU runtime it downloads the publisher's 150 test patients into a separate test store with the same code and checks (one more pass over the three author archives, about 474 GB streamed) and stops. On a GPU runtime it checks every frozen model file against its checksum, has each model score 10 validation patients again and records how closely it gives its saved scores, then scores every test scan once with run 4, the crop network alone, the dense baselines and run 3, saves the scores, and reports the plan's comparisons. Once test scores exist, later runs show them and never score again.
+2. `RUN = "authors_comparison"` compares the model with the detectors of the M3Dsynth paper after the test (post hoc). On a GPU runtime the frozen crop network scores the authors' test images once (64 slices of the full slice around each edited or unedited site, as the authors' code cuts them) and reports balanced accuracy, the share of edited images caught at 1% false alarms and AUROC, beside the same measures on whole test scans. `RUN = "test"` is the frozen test run, scored once on 3 December 2026. On a CPU runtime it downloads the publisher's 150 test patients into a separate test store with the same code and checks (one more pass over the three author archives, about 474 GB streamed) and stops. On a GPU runtime it checks every frozen model file against its checksum, has each model score 10 validation patients again and records how closely it gives its saved scores, then scores every test scan once with run 4, the crop network alone, the dense baselines and run 3, saves the scores, and reports the plan's comparisons. Once test scores exist, later runs show them and never score again.
    The comparison also scores matched authentic windows and reports localization, low-FPR performance,
    padding, paired differences and patient-balanced estimates. After a disconnect, keep
    `RUN = "authors_comparison"` and Run all again in one runtime. The notebook restores verified
@@ -71,4 +81,4 @@ When a run finishes and every saved file has been read back, the last cell waits
 
 The notebook clones this repository at `CODE_REF` (default `main`) and saves the exact commit with each run. The M3Dsynth metadata tables are fetched from the authors' repository at a pinned commit and checked against recorded checksums.
 
-Test patients from the publisher's partition are not downloaded or opened by data preparation, diagnostics, training, or model selection. Only `RUN = "test"` downloads them, into their own store, and scores them once with the frozen models; `RUN = "authors_comparison"` reads that store once more, after the test, for the post hoc comparison.
+Test patients from the publisher's partition are not downloaded or opened by data preparation, diagnostics, training, or model selection. Only `RUN = "test"` downloads them, into their own store, and scores them once with the frozen models; `RUN = "authors_comparison"` reads this store for the window comparison. Whole-scan follow-ups use this store under their own protocol.
